@@ -448,7 +448,7 @@ CONTAINS
 
          CALL route_hist_write_ucat (a_floodfrc_ucat, 'f_floodfrc', &
             longname = 'flooded area fraction', &
-            units = '-')
+            units = '1')
 
       ENDIF
 
