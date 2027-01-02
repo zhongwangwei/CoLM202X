@@ -588,7 +588,8 @@ CONTAINS
             ELSE
                volresv(ucat2resv(i)) = volwater
                ! Count the local volume once at admission, outside the substep loop.
-               ! qresv_in remains the channel flux used by reservoir_operation.
+               ! Dispatch qresv_in adds the period-mean local runoff rate; post-exchange
+               ! qresv_in is reset to channel/upstream inflow only for a_qresv_in history.
                irsv = ucat2resv(i)
                a_qresv_runoff(irsv) = a_qresv_runoff(irsv) + acc_rnof_uc(i)
                wdsrf_ucat(i) = floodplain_curve(i)%depth (volwater)
