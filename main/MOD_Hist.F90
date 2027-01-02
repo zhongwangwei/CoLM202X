@@ -5346,7 +5346,7 @@ ENDIF
 
          CALL write_history_variable_2d ( DEF_hist_vars%floodfrc, a_floodfrc_pch,       &
             file_hist, 'f_floodfrc', itime_in_file, sumarea_inpm, filter_inpm,          &
-            'flooded area fraction', '100%', nac_one)
+            'flooded area fraction', '1', nac_one)
 
          IF (trim(HistForm) == 'Gridded') THEN
             CALL write_history_variable_2d ( DEF_hist_vars%floodarea, a_floodfrc_pch,   &
