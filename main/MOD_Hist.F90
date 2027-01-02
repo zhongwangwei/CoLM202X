@@ -5315,10 +5315,10 @@ ENDIF
             itime_in_file, trim(file_hist)/=trim(file_last))
 
          IF (p_is_worker) THEN
-            IF (numpatch > 0) THEN
-               allocate (nac_one (numpatch))
-               nac_one = 1.
-            ENDIF
+            allocate (nac_one (numpatch))
+            nac_one = 1._r8
+         ELSE
+            allocate (nac_one (0))
          ENDIF
 
          IF (HistForm == 'Gridded') THEN
@@ -5344,15 +5344,7 @@ ENDIF
             filter_ucat, 'regridded river mouth discharge into ocean', 'm^3/s',         &
             nac_one, input_mode = 'total')
 
-         CALL write_history_variable_2d ( DEF_hist_vars%floodfrc, a_floodfrc_pch,       &
-            file_hist, 'f_floodfrc', itime_in_file, sumarea_inpm, filter_inpm,          &
-            'flooded area fraction', '1', nac_one)
-
-         IF (trim(HistForm) == 'Gridded') THEN
-            CALL write_history_variable_2d ( DEF_hist_vars%floodarea, a_floodfrc_pch,   &
-               file_hist, 'f_floodarea', itime_in_file, sumarea_one, filter_inpm,       &
-               'flooded area', 'km^2', nac_one)
-         ENDIF
+         CALL write_flood_grid (file_hist, itime_in_file, sumarea_one, nac_one)
 
          IF (allocated(nac_one   )) deallocate (nac_one   )
 #endif
@@ -5387,6 +5379,48 @@ ENDIF
       ENDIF
 
    END SUBROUTINE hist_out
+
+
+#ifdef GridRiverLakeFlow
+   SUBROUTINE write_flood_grid (file_hist, itime, area_divisor, samples)
+
+   USE MOD_Block, only: gblock
+   IMPLICIT NONE
+
+   character(len=*), intent(in) :: file_hist
+   integer, intent(in) :: itime
+   type(block_data_real8_2d), intent(inout) :: area_divisor
+   real(r8), allocatable, intent(in) :: samples(:)
+   logical, allocatable :: valid(:)
+   integer :: b, x, y
+
+      IF (.not. (DEF_hist_vars%floodarea .or. DEF_hist_vars%floodfrc)) RETURN
+      IF (p_is_worker) THEN
+         valid = filter_inpm .and. (a_floodfrc_pch /= spval)
+      ELSE
+         allocate (valid(0))
+      ENDIF
+      IF (trim(HistForm) == 'Gridded') THEN
+         CALL mp2g_hist%get_sumarea(sumarea_inpm, valid)
+         ! Match the gridded writer's support threshold for both variables.
+         IF (p_is_io .and. DEF_hist_vars%floodarea) THEN
+            DO b = 1, gblock%nblkme
+               x = gblock%xblkme(b)
+               y = gblock%yblkme(b)
+               IF (ghist%xcnt(x) == 0 .or. ghist%ycnt(y) == 0) CYCLE
+               area_divisor%blk(x,y)%val = merge(1._r8, 0._r8, sumarea_inpm%blk(x,y)%val > 0.00001)
+            ENDDO
+         ENDIF
+      ENDIF
+      IF (DEF_hist_vars%floodfrc) CALL write_history_variable_2d (.true., a_floodfrc_pch, &
+         file_hist, 'f_floodfrc', itime, sumarea_inpm, valid, &
+         'inundated fraction of valid mapped patch area', '1', samples)
+      IF (trim(HistForm) == 'Gridded' .and. DEF_hist_vars%floodarea) &
+         CALL write_history_variable_2d (.true., a_floodfrc_pch, file_hist, 'f_floodarea', &
+            itime, area_divisor, valid, 'inundated area on valid mapped patch support', 'km^2', samples)
+
+   END SUBROUTINE write_flood_grid
+#endif
 
 
    SUBROUTINE write_history_variable_2d ( is_hist, &

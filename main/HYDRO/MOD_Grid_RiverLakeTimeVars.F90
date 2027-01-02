@@ -14,7 +14,7 @@ MODULE MOD_Grid_RiverLakeTimeVars
    USE MOD_Grid_RiverLakeBifurcation, only: write_bifurcation_restart
    IMPLICIT NONE
 
-   integer, parameter :: GRIDRIVER_RESTART_SCHEMA_VERSION = 2
+   integer, parameter :: GRIDRIVER_RESTART_SCHEMA_VERSION = 3 ! C1, authoritative V and separate P
    integer, parameter :: GRIDRIVER_UCATCH_IDENTITY_VERSION = 1
    integer, parameter :: GRIDRIVER_RESERVOIR_IDENTITY_VERSION = 1
 
@@ -24,6 +24,7 @@ MODULE MOD_Grid_RiverLakeTimeVars
    logical :: wdsrf_ucat_prev_valid = .false.
    logical :: wdsrf_ucat_prev_restart_found = .false.
    logical :: restart_transaction_validated = .false.
+   logical :: restart_reservoir_enabled = .false.
    logical :: restart_feature_manifest_present = .false.
    logical :: restart_bifurcation_enabled = .false.
    logical :: restart_levee_enabled = .false.
@@ -182,11 +183,12 @@ CONTAINS
 
    character(len=*), intent(in) :: file_restart
    logical, intent(out) :: legacy_restart
-   integer :: has_flags(5), restart_schema, restart_complete, identity_expected
-   integer :: feature_bifurcation, feature_levee
+   integer :: has_flags(6), restart_schema, restart_complete, identity_expected
+   integer :: feature_bifurcation, feature_levee, feature_d
 
       has_flags = 0
       restart_transaction_validated = .false.
+      restart_reservoir_enabled = .false.
       restart_feature_manifest_present = .false.
       restart_bifurcation_enabled = .false.
       restart_levee_enabled = .false.
@@ -198,20 +200,15 @@ CONTAINS
             readflag = .false.)) has_flags(4) = 1
          IF (ncio_var_exist(file_restart, 'gridriver_restart_feature_levee', &
             readflag = .false.)) has_flags(5) = 1
+         IF (ncio_var_exist(file_restart, 'gridriver_restart_feature_reservoir', &
+            readflag = .false.)) has_flags(6) = 1
       ENDIF
 #ifdef USEMPI
-      CALL mpi_bcast (has_flags, 5, MPI_INTEGER, p_address_master, p_comm_glb, p_err)
+      CALL mpi_bcast (has_flags, 6, MPI_INTEGER, p_address_master, p_comm_glb, p_err)
 #endif
 
       legacy_restart = all(has_flags == 0)
-      IF (legacy_restart) THEN
-         IF (p_is_master) THEN
-            write(*,'(A)') 'WARNING: legacy GridRiverLake restart has no transaction or ucatch identity metadata.'
-            call flush(6)
-         ENDIF
-         restart_transaction_validated = .true.
-         RETURN
-      ENDIF
+      IF (legacy_restart) CALL CoLM_stop('Unversioned gridriver restart: C1 schema 3 required')
 
       identity_expected = merge(1, 0, totalnumucat > 0)
       IF (has_flags(1) /= 1 .or. has_flags(2) /= 1 .or. has_flags(3) /= identity_expected) THEN
@@ -220,33 +217,30 @@ CONTAINS
 
       CALL ncio_read_bcast_serial (file_restart, 'gridriver_restart_schema', restart_schema)
       CALL ncio_read_bcast_serial (file_restart, 'gridriver_restart_complete', restart_complete)
-      IF (restart_schema /= 1 .and. restart_schema /= GRIDRIVER_RESTART_SCHEMA_VERSION) THEN
-         CALL CoLM_stop ('unsupported GridRiverLake restart schema')
+      IF (restart_schema /= GRIDRIVER_RESTART_SCHEMA_VERSION) THEN
+         CALL CoLM_stop ('Incompatible storage curve: C1 requires gridriver schema 3')
       ENDIF
       IF (restart_complete /= 1) THEN
          CALL CoLM_stop ('GridRiverLake restart transaction is not complete')
       ENDIF
 
-      IF (restart_schema == 1) THEN
-         restart_transaction_validated = .true.
-         RETURN
+      IF (any(has_flags(4:6) /= 1)) THEN
+         CALL CoLM_stop ('GridRiverLake schema-v3 restart is missing feature manifest')
       ENDIF
-      IF (restart_schema == GRIDRIVER_RESTART_SCHEMA_VERSION) THEN
-         IF (has_flags(4) /= 1 .or. has_flags(5) /= 1) THEN
-            CALL CoLM_stop ('GridRiverLake schema-v2 restart is missing feature manifest')
-         ENDIF
-         CALL ncio_read_bcast_serial (file_restart, &
-            'gridriver_restart_feature_bifurcation', feature_bifurcation)
-         CALL ncio_read_bcast_serial (file_restart, &
-            'gridriver_restart_feature_levee', feature_levee)
-         IF ((feature_bifurcation /= 0 .and. feature_bifurcation /= 1) .or. &
-             (feature_levee /= 0 .and. feature_levee /= 1)) THEN
-            CALL CoLM_stop ('invalid GridRiverLake restart feature manifest')
-         ENDIF
-         restart_feature_manifest_present = .true.
-         restart_bifurcation_enabled = feature_bifurcation == 1
-         restart_levee_enabled = feature_levee == 1
+      CALL ncio_read_bcast_serial (file_restart, &
+         'gridriver_restart_feature_bifurcation', feature_bifurcation)
+      CALL ncio_read_bcast_serial (file_restart, &
+         'gridriver_restart_feature_levee', feature_levee)
+      IF ((feature_bifurcation /= 0 .and. feature_bifurcation /= 1) .or. &
+          (feature_levee /= 0 .and. feature_levee /= 1)) THEN
+         CALL CoLM_stop ('invalid GridRiverLake restart feature manifest')
       ENDIF
+      restart_feature_manifest_present = .true.
+      restart_bifurcation_enabled = feature_bifurcation == 1
+      restart_levee_enabled = feature_levee == 1
+      CALL ncio_read_bcast_serial (file_restart, 'gridriver_restart_feature_reservoir', feature_d)
+      IF (feature_d /= 0 .and. feature_d /= 1) CALL CoLM_stop('Invalid C1 reservoir flag')
+      restart_reservoir_enabled = feature_d == 1
       restart_transaction_validated = .true.
 
    END SUBROUTINE validate_gridriver_restart_transaction
@@ -326,7 +320,6 @@ CONTAINS
    real(r8), allocatable :: identity(:,:), identity_restart(:,:)
 
       IF (legacy_restart) RETURN
-      IF (DEF_Reservoir_Method <= 0 .or. totalnumresv <= 0) RETURN
 
       has_identity = .false.
       IF (p_is_master) has_identity = ncio_var_exist(&
@@ -334,9 +327,17 @@ CONTAINS
 #ifdef USEMPI
       CALL mpi_bcast (has_identity, 1, MPI_LOGICAL, p_address_master, p_comm_glb, p_err)
 #endif
+
+      IF (DEF_Reservoir_Method <= 0 .or. totalnumresv <= 0) THEN
+         IF (has_identity) THEN
+            CALL CoLM_stop ('Cannot drop persisted reservoir storage when active reservoir count is zero')
+         ENDIF
+         RETURN
+      ENDIF
+
       IF (.not. has_identity) THEN
          IF (restart_feature_manifest_present) THEN
-            CALL CoLM_stop ('GridRiverLake schema-v2 restart is missing required reservoir identity')
+            CALL CoLM_stop ('GridRiverLake schema-v3 restart is missing required reservoir identity')
          ENDIF
          RETURN
       ENDIF
@@ -458,7 +459,9 @@ CONTAINS
       gridriver_restart_file = trim(file_restart)
       CALL validate_gridriver_restart_transaction (file_restart, legacy_restart)
       CALL validate_gridriver_ucatch_identity (file_restart, legacy_restart)
-      CALL validate_gridriver_reservoir_identity (file_restart, legacy_restart)
+      IF (restart_reservoir_enabled .and. DEF_Reservoir_Method <= 0) &
+         CALL CoLM_stop('Cannot drop independent reservoir storage on a D to non-D restart')
+      IF (restart_reservoir_enabled) CALL validate_gridriver_reservoir_identity (file_restart, legacy_restart)
 
       acctime_rnof = 0._r8
       IF (allocated(acc_rnof_uc)) acc_rnof_uc = 0._r8
@@ -482,17 +485,20 @@ CONTAINS
 #endif
       IF (restart_feature_manifest_present) THEN
          IF (base_var_flags(3) /= 1) THEN
-            CALL CoLM_stop ('GridRiverLake schema-v2 restart is missing required base state')
+            CALL CoLM_stop ('GridRiverLake schema-v3 restart is missing required base state')
          ENDIF
          IF (totalnumucat > 0) THEN
             IF (base_var_flags(1) /= 1 .or. base_var_flags(2) /= 1 .or. &
                 base_var_flags(4) /= 1 .or. base_var_flags(5) /= 1) THEN
-               CALL CoLM_stop ('GridRiverLake schema-v2 restart is missing required base state')
+               CALL CoLM_stop ('GridRiverLake schema-v3 restart is missing required base state')
             ENDIF
          ENDIF
-         IF (DEF_Reservoir_Method > 0 .and. totalnumresv > 0 .and. base_var_flags(6) /= 1) THEN
-            CALL CoLM_stop ('GridRiverLake schema-v2 restart is missing required base state')
+         IF (restart_reservoir_enabled .and. totalnumresv > 0 .and. base_var_flags(6) /= 1) THEN
+            CALL CoLM_stop ('GridRiverLake schema-v3 restart is missing required base state')
          ENDIF
+      ENDIF
+      IF (base_var_flags(6) == 1 .and. (DEF_Reservoir_Method <= 0 .or. totalnumresv <= 0)) THEN
+         CALL CoLM_stop ('Cannot drop persisted reservoir storage when active reservoir count is zero')
       ENDIF
 
       IF (totalnumucat > 0) THEN
@@ -542,10 +548,14 @@ CONTAINS
       ENDIF
       wdsrf_ucat_prev_valid = .true.
 
-      IF (DEF_Reservoir_Method > 0) THEN
+      IF (DEF_Reservoir_Method > 0 .and. .not. restart_reservoir_enabled) THEN
+         ! Paired non-D seed: new reservoirs inherit river inventory at activation.
+         IF (base_var_flags(6) /= 0) CALL CoLM_stop('Unexpected reservoir inventory in non-D seed')
+         volresv = spval
+         qresv_ups_prev = 0._r8
+      ELSEIF (restart_reservoir_enabled) THEN
          IF (totalnumresv > 0) THEN
             CALL vector_read_and_scatter (file_restart, volresv, numresv, 'volresv', resv_data_address)
-            ! absent in restarts written before it existed: start from no upstream release
             has_var = .false.
             IF (p_is_master) has_var = ncio_var_exist(file_restart, 'qresv_ups_prev', readflag = .false.)
 #ifdef USEMPI
@@ -554,8 +564,8 @@ CONTAINS
             IF (has_var) THEN
                CALL vector_read_and_scatter (file_restart, qresv_ups_prev, numresv, &
                   'qresv_ups_prev', resv_data_address)
-            ELSEIF (allocated(qresv_ups_prev)) THEN
-               qresv_ups_prev = 0._r8
+            ELSE
+               CALL CoLM_stop('C1 reservoir restart missing qresv_ups_prev')
             ENDIF
          ENDIF
       ENDIF
@@ -598,6 +608,7 @@ CONTAINS
       ENDDO
       IF (DEF_Reservoir_Method > 0 .and. totalnumresv > 0 .and. base_var_flags(6) == 1) THEN
          DO i = 1, size(volresv)
+            IF (.not. ieee_is_finite(qresv_ups_prev(i))) invalid_base_count = invalid_base_count + 1
             IF (.not. ieee_is_finite(volresv(i))) THEN
                invalid_base_count = invalid_base_count + 1
             ELSEIF (volresv(i) < 0._r8 .and. volresv(i) /= spval) THEN
@@ -645,6 +656,8 @@ CONTAINS
          CALL ncio_write_serial (file_restart, 'gridriver_restart_complete', 0)
          CALL ncio_write_serial (file_restart, 'gridriver_restart_feature_bifurcation', &
             merge(1, 0, DEF_USE_BIFURCATION))
+         CALL ncio_write_serial (file_restart, 'gridriver_restart_feature_reservoir', &
+            merge(1, 0, DEF_Reservoir_Method > 0 .and. totalnumresv > 0))
          CALL ncio_write_serial (file_restart, 'gridriver_restart_feature_levee', &
             merge(1, 0, DEF_USE_LEVEE))
       ENDIF

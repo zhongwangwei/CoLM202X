@@ -1126,6 +1126,7 @@ CONTAINS
          CALL resv_sum (file, mode, 'hist_acctime_resv', acctime_resv)
          CALL resv_sum (file, mode, 'hist_volresv',      a_volresv   )
          CALL resv_sum (file, mode, 'hist_qresv_in',     a_qresv_in  )
+         CALL resv_sum (file, mode, 'hist_qresv_runoff', a_qresv_runoff)
          CALL resv_sum (file, mode, 'hist_qresv_out',    a_qresv_out )
       ENDIF
 

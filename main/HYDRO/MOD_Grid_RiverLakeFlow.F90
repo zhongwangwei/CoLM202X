@@ -22,7 +22,7 @@ MODULE MOD_Grid_RiverLakeFlow
    USE MOD_Grid_RiverLakeHist
    USE MOD_Grid_RiverLakeLevee, only: has_levee, levsto, levdph, levee_init, read_levee_restart, &
       levee_visible_volume_from_stage, levee_repartition_storage, levee_apply_protected_flux, levee_final, &
-      levee_fldstg
+      levee_dual_pool_diag, levee_restore_dual_pool
    USE MOD_Grid_RiverLakeBifurcation, only: bifurcation_init, read_bifurcation_restart, &
       bifurcation_final, bifurcation_calc, &
       bif_hflux_sum, bif_hflux_lev, bif_lev_hflux_sum, bif_path_active
@@ -90,9 +90,7 @@ CONTAINS
       integer, intent(in) :: start_year
       logical, intent(in) :: spinup
 
-      integer :: i, irsv
       logical :: bif_restart_loaded
-      real(r8) :: migrated_stage
       logical, allocatable :: levee_storage_folded(:)
 
       acctime_rnof_max = DEF_GRIDBASED_ROUTING_MAX_DT
@@ -119,9 +117,13 @@ CONTAINS
       ! static slope of the cells upstream of reservoirs (reads topo_distance)
       IF (DEF_Reservoir_Method > 0) CALL reservoir_upstream_init ()
 
-      allocate (levee_storage_folded(numucat))
-      levee_storage_folded = .false.
       CALL levee_init()
+      IF (p_is_worker) THEN
+         allocate (levee_storage_folded(numucat))
+      ELSE
+         allocate (levee_storage_folded(0))
+      ENDIF
+      levee_storage_folded = .false.
       IF (len_trim(gridriver_restart_file) > 0) THEN
          CALL read_levee_restart(gridriver_restart_file, &
             restart_transaction_validated, restart_feature_manifest_present, &
@@ -129,6 +131,10 @@ CONTAINS
             volwater_ucat_io = volwater_ucat, volwater_ucat_valid_io = volwater_ucat_valid, &
             wdsrf_ucat_in = wdsrf_ucat, storage_folded_out = levee_storage_folded)
       ENDIF
+
+      CALL rebuild_volwater_ucat ()
+      CALL restore_routing_stages (start_year, levee_storage_folded)
+      deallocate (levee_storage_folded)
 
       IF (DEF_USE_BIFURCATION) THEN
          CALL bifurcation_init()
@@ -143,31 +149,6 @@ CONTAINS
             ENDIF
          ENDIF
       ENDIF
-
-      ! Folding changes storage; disabling levees also changes the stage-volume
-      ! curve when the old protected pool was empty. Preserve extrapolation
-      ! history for ordinary cells whose stored stage already matches the curve.
-      IF (volwater_ucat_valid .and. p_is_worker) THEN
-         DO i = 1, numucat
-            IF (lake_type(i) == 2) CYCLE
-            IF (.not. levee_storage_folded(i)) THEN
-               IF (.not. restart_levee_enabled) CYCLE
-               IF (DEF_USE_LEVEE .and. has_levee(i)) CYCLE
-               ! Cold-start zero storage is rebuilt from its positive stage below.
-               IF (volwater_ucat(i) <= 0._r8 .and. wdsrf_ucat(i) > RIVERMIN) CYCLE
-               migrated_stage = floodplain_curve(i)%depth(volwater_ucat(i))
-               IF (abs(migrated_stage - wdsrf_ucat(i)) <= &
-                   64._r8 * epsilon(1._r8) * max(1._r8, abs(migrated_stage), abs(wdsrf_ucat(i)))) CYCLE
-            ELSE
-               migrated_stage = floodplain_curve(i)%depth(volwater_ucat(i))
-            ENDIF
-            wdsrf_ucat(i) = migrated_stage
-            wdsrf_ucat_prev(i) = wdsrf_ucat(i)
-         ENDDO
-      ENDIF
-      deallocate (levee_storage_folded)
-
-      CALL rebuild_volwater_ucat ()
 
 #ifdef MaterialTransport
       ! material pools from the river restart, else from the water state
@@ -207,6 +188,43 @@ CONTAINS
    END SUBROUTINE allocate_flood_patch
 
    ! ---------
+   SUBROUTINE restore_routing_stages (year, levee_storage_folded)
+
+   USE MOD_Vars_Global, only: spval
+   integer, intent(in) :: year
+   logical, intent(in) :: levee_storage_folded(:)
+   integer :: i, irsv
+   real(r8) :: fraction, depth
+   logical :: built
+
+      IF (.not. p_is_worker) RETURN
+      DO i = 1, numucat
+         built = .false.
+         IF (lake_type(i) == 2) THEN
+            irsv = ucat2resv(i)
+            built = year >= dam_build_year(irsv)
+         ENDIF
+         IF (built) THEN
+            IF (volresv(irsv) == spval) volresv(irsv) = volwater_ucat(i)
+            depth = floodplain_curve(i)%depth(volresv(irsv))
+         ELSEIF (has_levee(i)) THEN
+            ! Same-mode L restart preserves independent (V, P); first activation
+            ! from a non-L seed performs a one-time equilibrium partition.
+            CALL levee_restore_dual_pool(i, volwater_ucat(i), levsto(i), &
+               restart_levee_enabled, depth, levdph(i), fraction)
+         ELSE
+            ! read_levee_restart already folded P when L was disabled.
+            depth = floodplain_curve(i)%depth(volwater_ucat(i))
+         ENDIF
+         wdsrf_ucat(i) = depth
+         IF (.not. wdsrf_ucat_prev_restart_found .or. (restart_levee_enabled .neqv. DEF_USE_LEVEE) &
+             .or. levee_storage_folded(i)) &
+            wdsrf_ucat_prev(i) = depth
+      ENDDO
+
+   END SUBROUTINE restore_routing_stages
+
+   ! ---------
    SUBROUTINE rebuild_volwater_ucat ()
 
    IMPLICIT NONE
@@ -214,8 +232,7 @@ CONTAINS
 
       IF (p_is_worker) THEN
          DO i = 1, numucat
-            IF (.not. volwater_ucat_valid .or. &
-                (volwater_ucat(i) <= 0._r8 .and. wdsrf_ucat(i) > RIVERMIN)) THEN
+            IF (.not. volwater_ucat_valid) THEN
                IF (DEF_USE_LEVEE .and. has_levee(i)) THEN
                   volwater_ucat(i) = levee_visible_volume_from_stage(i, wdsrf_ucat(i), levsto(i))
                ELSE
@@ -377,6 +394,7 @@ CONTAINS
 
    real(r8), allocatable :: hflux_resv(:)
    real(r8), allocatable :: mflux_resv(:)
+   real(r8), allocatable :: qresv_runoff_rate(:)
 
    real(r8), allocatable :: hflux_sumups(:)
    real(r8), allocatable :: mflux_sumups(:)
@@ -389,19 +407,7 @@ CONTAINS
    real(r8), allocatable :: normal_outgoing_rate(:), ordinary_scale(:), ordinary_scale_next(:)
    real(r8), allocatable :: volresv_safe(:)
    real(r8), allocatable :: levee_floodarea(:)
-   ! volwater_curve(i) = floodplain_curve(i)%volume(wdsrf_ucat(i)), stored right after
-   ! every assignment of wdsrf_ucat(i) in this routine.
-   ! Reason: without bifurcation and levee the water volume is not carried but
-   ! recomputed from the depth, and that was done 2-3 times per unit catchment and
-   ! substep (CFL/negative-water constraint, storage update, accumulation) for the
-   ! same depth.  The table lookup was the largest single cost of routing on the
-   ! global network (~30% of routing CPU), so it is now done once per depth change.
-   ! Results are unchanged, bit for bit: wdsrf_ucat(i) of a river catchment is only
-   ! assigned at the two places that refresh volwater_curve(i) (before the substep
-   ! loop and in the storage update), so every read gets the value the same
-   ! function would return for the same depth.
-   ! With bifurcation or levee, volwater_ucat is used as before and this is unused.
-   real(r8), allocatable :: volwater_curve(:)
+   ! Every switch combination carries visible storage in volwater_ucat.
 
    real(r8) :: veloct_fc, height_fc, momen_fc, zsurf_fc
    real(r8) :: bedelv_fc, height_up, height_dn
@@ -495,7 +501,6 @@ CONTAINS
          allocate (sum_zgrad_riv (numucat))
          allocate (ucatfilter    (numucat))
          allocate (levee_floodarea(numucat))
-         allocate (volwater_curve (numucat))
          levee_floodarea = 0._r8
 
          allocate (hflux_sumups  (numucat))
@@ -535,7 +540,7 @@ CONTAINS
                IF (year >= dam_build_year(irsv)) THEN
                   is_built_resv(i) = .true.
                   IF (volresv(irsv) == spval) THEN
-                     volresv(irsv) = floodplain_curve(i)%volume (wdsrf_ucat(i))
+                     volresv(irsv) = volwater_ucat(i)
                   ELSE
                      wdsrf_ucat(i) = floodplain_curve(i)%depth (volresv(irsv))
                   ENDIF
@@ -544,11 +549,7 @@ CONTAINS
 
             IF (.not. is_built_resv(i)) THEN
                momen_riv(i) = wdsrf_ucat(i) * veloc_riv(i)
-               IF (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE) THEN
-                  volwater = volwater_ucat(i)
-               ELSE
-                  volwater = floodplain_curve(i)%volume (wdsrf_ucat(i))
-               ENDIF
+               volwater = volwater_ucat(i)
             ELSE
                ! water in reservoirs is assumued to be stationary.
                momen_riv(i) = 0
@@ -566,6 +567,8 @@ CONTAINS
 
             IF (.not. is_built_resv(i)) THEN
                IF (DEF_USE_LEVEE .and. has_levee(i)) THEN
+                  ! dt omitted: resolve overtopping/submergence and refresh
+                  ! stages only (flap-gate drainage runs on each routing substep).
                   CALL levee_repartition_storage(i, volwater, wdsrf_ucat(i), fldfrc_levee, &
                      vis_vol_bef_lv, levsto_bef_lv)
                   levee_floodarea(i) = fldfrc_levee * topo_area(i)
@@ -575,10 +578,6 @@ CONTAINS
 #endif
                ELSE
                   wdsrf_ucat(i) = floodplain_curve(i)%depth (volwater)
-                  ! wdsrf_ucat(i) changed: refresh the stored volume read below
-                  ! (see volwater_curve; identical to computing it at each read)
-                  IF (.not. (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE)) &
-                     volwater_curve(i) = floodplain_curve(i)%volume (wdsrf_ucat(i))
                ENDIF
                volwater_ucat(i) = volwater
                IF (wdsrf_ucat(i) > RIVERMIN) THEN
@@ -588,6 +587,11 @@ CONTAINS
                ENDIF
             ELSE
                volresv(ucat2resv(i)) = volwater
+               ! Count the local volume once at admission, outside the substep loop.
+               ! Dispatch qresv_in adds the period-mean local runoff rate; post-exchange
+               ! qresv_in is reset to channel/upstream inflow only for a_qresv_in history.
+               irsv = ucat2resv(i)
+               a_qresv_runoff(irsv) = a_qresv_runoff(irsv) + acc_rnof_uc(i)
                wdsrf_ucat(i) = floodplain_curve(i)%depth (volwater)
             ENDIF
 
@@ -595,7 +599,22 @@ CONTAINS
 
 
          ! cells whose downstream cell is a built reservoir, for this call
-         IF (DEF_Reservoir_Method > 0) CALL reservoir_upstream_mark (is_built_resv, is_resv_upstream)
+         IF (DEF_Reservoir_Method > 0) THEN
+            CALL reservoir_upstream_mark (is_built_resv, is_resv_upstream)
+            ! Period-mean local runoff rate [m^3/s] for reservoir dispatch.
+            ! Water volume is already added once during runoff admission above;
+            ! this rate is passed to reservoir_operation only so dispatch sees
+            ! the same total inflow as history qresv_in and CaMa-Flood P2DAMINF.
+            allocate (qresv_runoff_rate (numresv))
+            qresv_runoff_rate = 0._r8
+            IF (ieee_is_finite(acctime_rnof) .and. acctime_rnof > 0._r8) THEN
+               DO i = 1, numucat
+                  IF (is_built_resv(i)) THEN
+                     qresv_runoff_rate(ucat2resv(i)) = max(acc_rnof_uc(i) / acctime_rnof, 0._r8)
+                  ENDIF
+               ENDDO
+            ENDIF
+         ENDIF
 
          ntimestep = 0
 #ifdef CoLMDEBUG
@@ -707,11 +726,7 @@ CONTAINS
                   ! cells upstream (see MOD_Grid_ReservoirUpstream).  The reservoir
                   ! does not use momentum and this cell's momentum is replaced by
                   ! the kinematic velocity below, so no pressure term is added.
-                  IF (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE) THEN
-                     volwater = volwater_ucat(i)
-                  ELSE
-                     volwater = volwater_curve(i)
-                  ENDIF
+                  volwater = volwater_ucat(i)
                   CALL reservoir_upstream_outflow (i, wdsrf_ucat(i), volwater, hflux_fc(i), veloc_kine(i))
                   mflux_fc(i) = hflux_fc(i) * veloc_kine(i)
                   zgrad_dn(i) = 0.
@@ -887,7 +902,13 @@ CONTAINS
                   IF (is_built_resv(i)) THEN
 
                      irsv = ucat2resv(i)
-                     qresv_in(irsv) = - sum_hflux_riv(i) + qresv_ups_prev(irsv)
+                     ! Include period-mean local runoff rate in dispatch inflow
+                     ! (matching CaMa-Flood P2DAMINF and history qresv_in).
+                     ! Post-exchange qresv_in below records channel/upstream
+                     ! inflow only so a_qresv_in + a_qresv_runoff does not
+                     ! double-count local runoff.
+                     qresv_in(irsv) = - sum_hflux_riv(i) + qresv_ups_prev(irsv) &
+                        + qresv_runoff_rate(irsv)
 
                      IF (volresv(irsv) > 1.e-4 * volresv_total(irsv) .or. &
                          (DEF_Reservoir_Method == 2 .and. volresv(irsv) > 0._r8)) THEN
@@ -950,12 +971,7 @@ CONTAINS
                IF (sum_hflux_riv(i) > 0) THEN
                   IF (.not. is_built_resv(i)) THEN
                      ! for river or lake catchment
-                     IF (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE) THEN
-                        volwater = volwater_ucat(i)
-                     ELSE
-                        ! was floodplain_curve(i)%volume(wdsrf_ucat(i)), same value
-                        volwater = volwater_curve(i)
-                     ENDIF
+                     volwater = volwater_ucat(i)
                   ELSE
                      ! for reservoir
                      volwater = volresv(ucat2resv(i))
@@ -1139,12 +1155,7 @@ CONTAINS
                IF (.not. ucatfilter(i)) CYCLE
 
                IF (.not. is_built_resv(i)) THEN
-                  IF (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE) THEN
-                     volwater = volwater_ucat(i)
-                  ELSE
-                     ! was floodplain_curve(i)%volume(wdsrf_ucat(i)), same value
-                     volwater = volwater_curve(i)
-                  ENDIF
+                  volwater = volwater_ucat(i)
                ELSE
                   volwater = volresv(ucat2resv(i))
                ENDIF
@@ -1180,18 +1191,16 @@ CONTAINS
                ENDIF
 
                IF (DEF_USE_LEVEE .and. has_levee(i) .and. (.not. is_built_resv(i))) THEN
+                  ! Pass substep dt to advance one-way gravity flap-gate drainage
+                  ! (P -> V only when z_v < z_p and DEF_LEVEE_DRAIN_TAU > 0).
                   CALL levee_repartition_storage(i, volwater, wdsrf_ucat(i), fldfrc_levee, &
-                     vis_vol_bef_lv2, levsto_bef_lv2)
+                     vis_vol_bef_lv2, levsto_bef_lv2, dt = dt_all(irivsys(i)))
                   levee_floodarea(i) = fldfrc_levee * topo_area(i)
 #ifdef MaterialTransport
                   CALL mt_rlc_levee_repartition (i, vis_vol_bef_lv2, levsto_bef_lv2, volwater, levsto(i))
 #endif
                ELSE
                   wdsrf_ucat(i) = floodplain_curve(i)%depth (volwater)
-                  ! wdsrf_ucat(i) changed: refresh the stored volume read below
-                  ! (see volwater_curve; identical to computing it at each read)
-                  IF (.not. (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE)) &
-                     volwater_curve(i) = floodplain_curve(i)%volume (wdsrf_ucat(i))
                ENDIF
 
                IF (is_built_resv(i)) THEN
@@ -1263,15 +1272,7 @@ CONTAINS
                   a_veloc_riv (i) = a_veloc_riv (i) + veloc_riv (i) * dt_all(irivsys(i))
                   a_discharge (i) = a_discharge (i) + hflux_fc  (i) * dt_all(irivsys(i))
 
-                  ! Bug fix: a leveed cell takes the levee result even when it is
-                  ! zero.  levee_fldstg returns fldfrc = levee_frc between bank top
-                  ! and levee top, and levee_frc = 0 (all floodplain protected) is
-                  ! valid, so zero means "not flooded"; falling back to the
-                  ! floodplain curve then put the protected floodplain under water
-                  ! in the history (the flood fraction published to the land kept
-                  ! the zero).  Only the history floodarea changes, and only for
-                  ! leveed cells; reservoirs have no levee (has_levee = .false.)
-                  ! and levee_floodarea was 0 for every other cell already.
+                  ! Zero is a valid sum of the two wet footprints; never fall back to the free curve.
                   IF (DEF_USE_LEVEE .and. has_levee(i) .and. (.not. is_built_resv(i))) THEN
                      floodarea = levee_floodarea(i)
                   ELSE
@@ -1282,12 +1283,7 @@ CONTAINS
                   IF (is_built_resv(i)) THEN
                      volwater = volresv(ucat2resv(i))
                   ELSE
-                     IF (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE) THEN
-                        volwater = volwater_ucat(i)
-                     ELSE
-                        ! was floodplain_curve(i)%volume(wdsrf_ucat(i)), same value
-                        volwater = volwater_curve(i)
-                     ENDIF
+                     volwater = volwater_ucat(i)
                   ENDIF
                   rivsto_hist = min(volwater, floodplain_curve(i)%rivstomax)
                   a_rivsto(i) = a_rivsto(i) + rivsto_hist * dt_all(irivsys(i))
@@ -1333,11 +1329,7 @@ CONTAINS
          totalvol_aft = 0.
          DO i = 1, numucat
             IF (.not. is_built_resv(i)) THEN
-               IF (DEF_USE_BIFURCATION .or. DEF_USE_LEVEE) THEN
-                  totalvol_aft = totalvol_aft + volwater_ucat(i)
-               ELSE
-                  totalvol_aft = totalvol_aft + volwater_curve(i)
-               ENDIF
+               totalvol_aft = totalvol_aft + volwater_ucat(i)
                IF (DEF_USE_LEVEE .and. has_levee(i)) totalvol_aft = totalvol_aft + levsto(i)
             ELSE
                totalvol_aft = totalvol_aft + volresv(ucat2resv(i))
@@ -1416,6 +1408,7 @@ CONTAINS
       IF (allocated(zgrad_dn     )) deallocate(zgrad_dn     )
       IF (allocated(hflux_resv   )) deallocate(hflux_resv   )
       IF (allocated(mflux_resv   )) deallocate(mflux_resv   )
+      IF (allocated(qresv_runoff_rate)) deallocate(qresv_runoff_rate)
       IF (allocated(hflux_sumups )) deallocate(hflux_sumups )
       IF (allocated(mflux_sumups )) deallocate(mflux_sumups )
       IF (allocated(zgrad_sumups )) deallocate(zgrad_sumups )
@@ -1428,7 +1421,6 @@ CONTAINS
       IF (allocated(ordinary_scale_next)) deallocate(ordinary_scale_next)
       IF (allocated(volresv_safe)) deallocate(volresv_safe)
       IF (allocated(levee_floodarea)) deallocate(levee_floodarea)
-      IF (allocated(volwater_curve )) deallocate(volwater_curve )
       IF (allocated(ucatfilter   )) deallocate(ucatfilter   )
       IF (allocated(dt_res       )) deallocate(dt_res       )
       IF (allocated(dt_all       )) deallocate(dt_all       )
@@ -1586,7 +1578,7 @@ CONTAINS
    IMPLICIT NONE
    integer, intent(in) :: year
    integer :: i
-   real(r8) :: visible, protected, stage, protected_stage, protected_new, fraction
+   real(r8) :: visible, protected, stage, protected_stage, fraction
    real(r8), allocatable :: density(:), grid_visible(:), grid_protected(:)
    real(r8), allocatable :: frac_uc(:), frac_grid(:)
 
@@ -1610,7 +1602,7 @@ CONTAINS
          IF (.not. volwater_ucat_valid) visible = max(0._r8, floodplain_curve(i)%volume(wdsrf_ucat(i)))
          IF (flood_reservoir_uc(i)) THEN
             IF (volresv(ucat2resv(i)) == spval) &
-               volresv(ucat2resv(i)) = floodplain_curve(i)%volume(wdsrf_ucat(i))
+               volresv(ucat2resv(i)) = volwater_ucat(i)
             visible = max(0._r8, volresv(ucat2resv(i)))
          ENDIF
          protected = 0._r8
@@ -1619,7 +1611,8 @@ CONTAINS
          CALL mt_rlc_equilibrate_cell (i, visible, DEF_USE_LEVEE .and. has_levee(i))
 #endif
          IF (DEF_USE_LEVEE .and. has_levee(i)) THEN
-            CALL levee_fldstg(i, visible+protected, stage, protected_new, protected_stage, fraction)
+            ! Read-only dual-pool stage/wet-area diagnosis without merging V and P.
+            CALL levee_dual_pool_diag(i, visible, protected, stage, protected_stage, fraction)
          ELSE
             stage = floodplain_curve(i)%depth(visible)
             fraction = floodplain_curve(i)%floodarea(stage) / max(topo_area(i), 1._r8)
@@ -1781,6 +1774,8 @@ CONTAINS
 #endif
          IF (fraction_sum(j) > 0._r8) THEN
             IF (DEF_USE_LEVEE .and. has_levee(j) .and. .not. flood_reservoir_uc(j)) THEN
+               ! dt omitted: refresh dual-pool stages after land debit without
+               ! triggering flap-gate drainage.
                CALL levee_repartition_storage(j, volwater_ucat(j), wdsrf_ucat(j), &
                   fraction, visible_before, protected_before)
 #ifdef MaterialTransport

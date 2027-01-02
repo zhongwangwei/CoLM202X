@@ -60,6 +60,10 @@
 
    DEF_USE_BIFURCATION = .true.
    DEF_USE_LEVEE       = .true.
+   ! One-way gravity flap-gate / culvert drainage timescale [s] for protected-side
+   ! floodwater when river stage drops below protected stage (default 7 days;
+   ! set <= 0 for a pure closed dual-pool with no gravity drainage).
+   ! DEF_LEVEE_DRAIN_TAU = 604800.
 
    ! Two-way coupling: the flooded area feeds back to the land surface (evaporation
    ! and re-infiltration of floodwater). It sets DEF_Runoff_SCHEME = 0 (TOPMODEL with

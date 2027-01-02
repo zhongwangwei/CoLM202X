@@ -42,9 +42,13 @@ MODULE MOD_Grid_ReservoirUpstream
 !   Kept from CaMa: minimum slope 1e-5 (PMINSLP), floodplain Manning 0.10
 !   (PMANFLD), floodplain slope capped at 0.005, slope from the bank top
 !   elevations over the distance to the downstream cell (D2ELEVTN, D2NXTDST;
-!   here topo_rivelv + topo_rivhgt and topo_distance), and the floodplain flow
-!   area fldsto/rivlen - flddph*rivwth with CaMa's split of the storage
-!   (river storage rivstomax + rivlen*rivwth*flddph).  Not kept: the cap
+!   here topo_rivelv + topo_rivhgt and topo_distance), and the storage split
+!   rivsto = rivstomax + rivlen*rivwth*flddph.  Fixed relative to legacy CaMa
+!   UPDATE_INFLOW (SC-FIX-02 / SC-01): rivsto already removes the full
+!   above-bank channel prism L*W*flddph, so the non-overlapping floodplain
+!   cross-sectional area is area_fld = fldsto / rivlen (no second subtraction of
+!   flddph*rivwth).  Caller passes visible (river-side) volume volwater,
+!   excluding any isolated protected levee storage (levsto).  Not kept: the cap
 !   outflow <= storage/dt (here dt is chosen after the fluxes, and the storage
 !   bound on dt, or the outgoing-flux limiter with bifurcation, keeps the
 !   storage non-negative as for every other face), and CaMa's closing of
@@ -102,7 +106,7 @@ CONTAINS
             IF (ucat_next(i) > 0) THEN
                IF (nxtdst(i) > 0._r8) THEN
                   kine_slope(i) = max((elv(i) - elv_next(i)) / nxtdst(i), KINE_MIN_SLOPE)
-               ELSE
+               ELSEIF (topo_rivlen(i) > 0._r8) THEN
                   kine_slope(i) = max((elv(i) - elv_next(i)) / topo_rivlen(i), KINE_MIN_SLOPE)
                ENDIF
             ENDIF
@@ -165,7 +169,7 @@ CONTAINS
 
    real(r8) :: flddph, rivsto, fldsto, area_fld, veloc_fld
 
-      IF (wdsrf < KINE_MIN_DEPTH) THEN
+      IF (wdsrf < KINE_MIN_DEPTH .or. volwater <= 0._r8) THEN
          hflux = 0._r8
          veloc = 0._r8
          RETURN
@@ -175,12 +179,14 @@ CONTAINS
       veloc = topo_rivman(i)**(-1) * sqrt(kine_slope(i)) * wdsrf**(2._r8/3._r8)
       hflux = topo_rivwth(i) * wdsrf * veloc
 
-      ! floodplain, above the bank
+      ! floodplain, above the bank: rivsto already includes the full above-bank
+      ! channel prism rivlen * rivwth * flddph, so fldsto / rivlen is the exact
+      ! non-overlapping floodplain cross-sectional area (no double subtraction).
       flddph = max(wdsrf - topo_rivhgt(i), 0._r8)
-      IF (flddph > 0._r8) THEN
+      IF (flddph > 0._r8 .and. topo_rivlen(i) > 0._r8) THEN
          rivsto    = topo_rivstomax(i) + topo_rivlen(i) * topo_rivwth(i) * flddph
          fldsto    = max(volwater - rivsto, 0._r8)
-         area_fld  = max(fldsto / topo_rivlen(i) - flddph * topo_rivwth(i), 0._r8)
+         area_fld  = fldsto / topo_rivlen(i)
          veloc_fld = KINE_FLD_MANNING**(-1) * sqrt(min(KINE_FLD_MAX_SLOPE, kine_slope(i))) &
             * flddph**(2._r8/3._r8)
          hflux     = hflux + area_fld * veloc_fld

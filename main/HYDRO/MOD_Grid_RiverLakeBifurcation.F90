@@ -16,7 +16,7 @@ MODULE MOD_Grid_RiverLakeBifurcation
    USE MOD_Namelist, only: DEF_USE_LEVEE
    USE MOD_SPMD_Task
    USE MOD_Grid_Reservoir, only: ucat2resv
-   USE MOD_Grid_RiverLakeLevee, only: has_levee, levdph, levsto, levee_bashgt, &
+   USE MOD_Grid_RiverLakeLevee, only: has_levee, levdph, levsto, levee_prot_h0, &
       levee_visible_volume_from_stage
    USE MOD_Grid_RiverLakeNetwork, only: floodplain_curve
    IMPLICIT NONE
@@ -483,10 +483,10 @@ CONTAINS
                IF (has_levee(i_ucat)) THEN
                   has_levee_r8(i_ucat) = 1._r8
                   protected_wdsrf_ucat(i_ucat) = floodplain_curve(i_ucat)%rivhgt + levdph(i_ucat)
-                  ! A dry protected pool has zero depth but its bed is above
-                  ! the floodplain datum. Wet levdph already includes this bed.
+                  ! A dry protected pool has zero depth but its bed sits at
+                  ! levee_prot_h0 above the floodplain datum. Wet levdph already includes it.
                   IF (levsto(i_ucat) <= 0._r8) protected_wdsrf_ucat(i_ucat) = &
-                     floodplain_curve(i_ucat)%rivhgt + levee_bashgt(i_ucat)
+                     floodplain_curve(i_ucat)%rivhgt + levee_prot_h0(i_ucat)
                ELSE
                   protected_wdsrf_ucat(i_ucat) = wdsrf_ucat(i_ucat)
                ENDIF
