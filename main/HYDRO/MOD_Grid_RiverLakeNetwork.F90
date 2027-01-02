@@ -104,7 +104,7 @@ MODULE MOD_Grid_RiverLakeNetwork
    real(r8), allocatable :: topo_rivare    (:)   ! river channel area [m^2]
    real(r8), allocatable :: topo_rivstomax (:)   ! max river channel storage [m^3]
 
-   real(r8), allocatable :: topo_area      (:)   ! floodplain area [m^2]
+   real(r8), allocatable :: topo_area      (:)   ! unit-catchment area [m^2] (includes river channel)
    real(r8), allocatable :: topo_fldhgt    (:,:) ! floodplain height profile [m]
 
    real(r8), allocatable :: levee_frc_data (:)
@@ -143,8 +143,9 @@ MODULE MOD_Grid_RiverLakeNetwork
       real(r8), allocatable :: flphgt    (:) ! floodplain height profile [m]
       real(r8), allocatable :: flparea   (:) ! flood plain area [m^2]
       real(r8), allocatable :: flpaccare (:) ! flood plain accumulated area [m^2]
-      real(r8), allocatable :: flpstomax (:) ! max flood plain storage [m^3]
+      real(r8), allocatable :: flpstomax (:) ! cumulative above-bankfull storage integrated with A_eff = max(rivare, A_f_curve) [m^3]
    CONTAINS
+      procedure, PUBLIC :: init      => vol_depth_curve_init
       procedure, PUBLIC :: depth     => retrieve_depth_from_volume
       procedure, PUBLIC :: volume    => retrieve_volume_from_depth
       procedure, PUBLIC :: floodarea => retrieve_area_from_depth
@@ -204,7 +205,7 @@ CONTAINS
    integer  :: nucat, iriv, ngrdall, igrd, ngrd
    integer  :: p_np_rivsys, color
    integer  :: iworker, iwrkdsp
-   integer  :: iloc, i, j, ithis
+   integer  :: iloc, i, j, ithis, n_rivare_gt_area
    real(r8) :: sumwt
    logical  :: is_new
 
@@ -972,51 +973,20 @@ CONTAINS
             lake_type(:) = 0
 
             allocate (topo_rivare (numucat))
-            topo_rivare = topo_rivstomax / topo_rivhgt
 
             allocate (floodplain_curve (numucat))
 
+            n_rivare_gt_area = 0
             DO i = 1, numucat
-               floodplain_curve(i)%nlfp      = size(topo_fldhgt,1)
-               floodplain_curve(i)%rivhgt    = topo_rivhgt(i)
-               floodplain_curve(i)%rivstomax = topo_rivstomax(i)
-               floodplain_curve(i)%rivare    = topo_rivare(i)
-
-               allocate (floodplain_curve(i)%flphgt    (0:floodplain_curve(i)%nlfp))
-               allocate (floodplain_curve(i)%flparea   (0:floodplain_curve(i)%nlfp))
-               allocate (floodplain_curve(i)%flpaccare (0:floodplain_curve(i)%nlfp))
-               allocate (floodplain_curve(i)%flpstomax (0:floodplain_curve(i)%nlfp))
-
-               floodplain_curve(i)%flphgt(0)  = 0.
-               floodplain_curve(i)%flphgt(1:) = topo_fldhgt(:,i)
-
-               floodplain_curve(i)%flparea(0)  = 0.
-               floodplain_curve(i)%flparea(1:) = topo_area(i) / floodplain_curve(i)%nlfp
-
-               floodplain_curve(i)%flpaccare(0) = 0.
-               DO j = 1, floodplain_curve(i)%nlfp
-                  floodplain_curve(i)%flpaccare(j) = &
-                     floodplain_curve(i)%flpaccare(j-1) + floodplain_curve(i)%flparea(j)
-               ENDDO
-
-               ! [GridRiverLakeFlow] Bug fix: upstream integrates the storage of layer j
-               ! with the per-layer area increments, 0.5*(flparea(j)+flparea(j-1)).  The
-               ! flooded area at height h is the cumulative area flpaccare, so the storage
-               ! between two heights is the trapezoid of the cumulative areas, as used by
-               ! volume(), depth() and floodarea() of this type.  With the increments the
-               ! layer thresholds disagree with those functions: the volume jumps down at
-               ! each layer top (non-monotonic) and depth(volume(d)) /= d.  For example,
-               ! with three 1 m layers over 3000 m2, volume(4 m) = 2200 m3 but
-               ! volume(4.000001 m) = 1700 m3, and depth(2200 m3) = 4.236 m.
-               ! This changes results of all runs whose water rises onto the floodplain
-               ! (above the first layer).  The flood feedback always used this formula.
-               floodplain_curve(i)%flpstomax(0) = 0.
-               DO j = 1, floodplain_curve(i)%nlfp
-                  floodplain_curve(i)%flpstomax(j) = floodplain_curve(i)%flpstomax(j-1)        &
-                     + 0.5 * (floodplain_curve(i)%flpaccare(j) + floodplain_curve(i)%flpaccare(j-1)) &
-                           * (floodplain_curve(i)%flphgt(j)  - floodplain_curve(i)%flphgt(j-1))
-               ENDDO
+               topo_rivare(i) = channel_area(ucat_ucid(i), topo_rivhgt(i), topo_rivstomax(i), &
+                  topo_rivlen(i), topo_rivwth(i), topo_area(i), n_rivare_gt_area)
+               CALL floodplain_curve(i)%init (topo_rivhgt(i), topo_rivstomax(i), &
+                  topo_rivare(i), topo_area(i), topo_fldhgt(:,i))
             ENDDO
+            IF (n_rivare_gt_area > 0) THEN
+               write(*,'(A,I0,A,I0,A)') 'WARNING build_riverlake_network: ', n_rivare_gt_area, &
+                  ' of ', numucat, ' unit catchment(s) have rivare > topo_area; Scheme C uses max(rivare, A_f).'
+            ENDIF
 
          ENDIF
       ENDIF
@@ -1403,6 +1373,111 @@ CONTAINS
    END SUBROUTINE readin_riverlake_parameter
 
    !
+   ! Scheme C (Path C1): unified river-floodplain stage-storage curve.
+   ! Effective water-surface area above bankfull is A_eff(z) = max(A_r, A_f_curve(z)),
+   ! where A_f_curve(z) is the piecewise-linear hypsometric CDF built from topo_area
+   ! (unit-catchment area, including channel pixels) and topo_fldhgt.
+   FUNCTION channel_area (id, h, bank, length, width, area, n_gt_area) result(r)
+   USE MOD_SPMD_Task, only: CoLM_stop
+   integer, intent(in) :: id
+   real(r8), intent(in) :: h, bank, length, width, area
+   integer, intent(inout) :: n_gt_area
+   real(r8) :: r
+
+      IF (.not. all(ieee_is_finite([h,bank,length,width,area]))) THEN
+         write(*,*) 'Nonfinite river geometry, ucatch ', id
+         CALL CoLM_stop('C1 requires finite channel dimensions and storage')
+      ENDIF
+      IF (min(h,bank,length,width,area) <= 0._r8 .or. max(h,bank,length,width,area) >= 1.e19_r8) THEN
+         write(*,*) 'ucatch,H,Vbank,L,W,A ', id,h,bank,length,width,area
+         CALL CoLM_stop('Nonpositive or fill-scale river geometry')
+      ENDIF
+      r = bank / h
+      IF (abs(r - width*length) > 1.e-6_r8*r) THEN
+         write(*,*) 'ucatch,R,WL,A ', id,r,width*length,area
+         CALL CoLM_stop('C1 requires Vbank/H consistent with WL')
+      ENDIF
+      IF (r > area) THEN
+         n_gt_area = n_gt_area + 1
+         IF (n_gt_area <= 20) THEN
+            write(*,'(A,I0,A,ES13.5,A,ES13.5,A,F8.4,A)') &
+               'WARNING channel_area: ucatch ', id, ' rivare=', r, ' > topo_area=', area, &
+               ' (R/A=', r/area, ')'
+         ENDIF
+      ENDIF
+   END FUNCTION channel_area
+
+   SUBROUTINE vol_depth_curve_init (this, rivhgt, rivstomax, rivare, catarea, flphgt_in)
+   USE MOD_SPMD_Task, only: CoLM_stop
+
+   IMPLICIT NONE
+
+   class(vol_dep_curve_type), intent(inout) :: this
+   real(r8), intent(in) :: rivhgt
+   real(r8), intent(in) :: rivstomax
+   real(r8), intent(in) :: rivare
+   real(r8), intent(in) :: catarea
+   real(r8), intent(in) :: flphgt_in(:)
+
+   ! Local Variables
+   integer  :: j
+   real(r8) :: dh, a0, a1, ar, dstar, dv
+
+      IF (.not. all(ieee_is_finite([rivhgt,rivstomax,rivare,catarea])) .or. &
+          .not. all(ieee_is_finite(flphgt_in))) CALL CoLM_stop('Nonfinite C1 geometry')
+      IF (min(rivhgt,rivstomax,rivare,catarea) <= 0._r8 .or. &
+          abs(rivhgt*rivare-rivstomax) > 1.e-10_r8*rivstomax) CALL CoLM_stop('Invalid C1 bank or area')
+      IF (size(flphgt_in) == 0 .or. any(flphgt_in < 0._r8) .or. any(flphgt_in >= 1.e19_r8)) &
+         CALL CoLM_stop('Empty, negative or fill-scale C1 terrain')
+      IF (any(flphgt_in(2:) < flphgt_in(:size(flphgt_in)-1))) CALL CoLM_stop('Descending C1 terrain')
+
+      IF (allocated(this%flphgt   )) deallocate (this%flphgt   )
+      IF (allocated(this%flparea  )) deallocate (this%flparea  )
+      IF (allocated(this%flpaccare)) deallocate (this%flpaccare)
+      IF (allocated(this%flpstomax)) deallocate (this%flpstomax)
+
+      this%nlfp      = size(flphgt_in)
+      this%rivhgt    = rivhgt
+      this%rivstomax = rivstomax
+      this%rivare    = rivare
+
+      allocate (this%flphgt    (0:this%nlfp))
+      allocate (this%flparea   (0:this%nlfp))
+      allocate (this%flpaccare (0:this%nlfp))
+      allocate (this%flpstomax (0:this%nlfp))
+
+      this%flphgt(0) = 0._r8
+      this%flphgt(1:) = flphgt_in  ! Equal quantiles retain their zero-volume layers.
+      this%flparea(0) = 0._r8
+      this%flparea(1:) = catarea / real(this%nlfp, r8)
+
+      this%flpaccare(0) = 0._r8
+      DO j = 1, this%nlfp
+         this%flpaccare(j) = catarea * (real(j,r8) / real(this%nlfp,r8))
+      ENDDO
+
+      ar = MAX(this%rivare, 0._r8)
+      this%flpstomax(0) = 0._r8
+      DO j = 1, this%nlfp
+         dh = MAX(this%flphgt(j) - this%flphgt(j-1), 0._r8)
+         a0 = this%flpaccare(j-1)
+         a1 = this%flpaccare(j)
+         IF (dh <= 0._r8) THEN
+            dv = 0._r8
+         ELSEIF (a1 <= ar) THEN
+            dv = ar * dh
+         ELSEIF (a0 >= ar) THEN
+            dv = 0.5_r8 * (a0 + a1) * dh
+         ELSE
+            dstar = ((ar - a0) / (a1 - a0)) * dh
+            dv = ar * dstar + 0.5_r8 * (ar + a1) * (dh - dstar)
+         ENDIF
+         this%flpstomax(j) = this%flpstomax(j-1) + dv
+      ENDDO
+
+   END SUBROUTINE vol_depth_curve_init
+
+   !
    FUNCTION retrieve_depth_from_volume (this, volume) result(depth)
 
    IMPLICIT NONE
@@ -1412,13 +1487,23 @@ CONTAINS
    real(r8) :: depth
 
    ! Local Variables
-   real(r8) :: v0, g
+   real(r8) :: v0, vloc, ar, atop, h, a0, a1, da, dstar, vstar, vb, slope, denom, dd
    integer  :: i
 
-      v0 = volume - this%rivstomax
-      IF (v0 <= 0) THEN
-         depth = volume / this%rivare
+      IF (volume <= 0._r8) THEN
+         depth = 0._r8
+      ELSEIF (volume < this%rivstomax) THEN
+         IF (this%rivare > 0._r8) THEN
+            depth = volume / this%rivare
+         ELSE
+            depth = 0._r8
+         ENDIF
+      ELSEIF (volume == this%rivstomax) THEN
+         depth = this%rivhgt
       ELSE
+         v0 = volume - this%rivstomax
+         ar = MAX(this%rivare, 0._r8)
+
          i = 1
          DO WHILE (i <= this%nlfp)
             IF (v0 > this%flpstomax(i)) THEN
@@ -1428,13 +1513,54 @@ CONTAINS
             ENDIF
          ENDDO
 
-         IF (i == this%nlfp+1) THEN
-            depth = this%rivhgt + this%flphgt(this%nlfp) &
-               + (v0-this%flpstomax(this%nlfp)) / this%flpaccare(this%nlfp)
+         IF (i == this%nlfp + 1) THEN
+            atop = MAX(ar, this%flpaccare(this%nlfp))
+            IF (atop > 0._r8) THEN
+               depth = this%rivhgt + this%flphgt(this%nlfp) &
+                  + (v0 - this%flpstomax(this%nlfp)) / atop
+            ELSE
+               depth = this%rivhgt + this%flphgt(this%nlfp)
+            ENDIF
          ELSE
-            g = (this%flphgt(i)-this%flphgt(i-1))/this%flparea(i)
-            depth = this%rivhgt + this%flphgt(i-1) &
-               + g * (-this%flpaccare(i-1)+sqrt((this%flpaccare(i-1))**2+2*(v0-this%flpstomax(i-1))/g))
+            vloc = MAX(v0 - this%flpstomax(i-1), 0._r8)
+            h    = MAX(this%flphgt(i) - this%flphgt(i-1), 0._r8)
+            a0   = this%flpaccare(i-1)
+            a1   = this%flpaccare(i)
+            da   = this%flparea(i)
+
+            IF (h <= 0._r8 .or. vloc <= 0._r8) THEN
+               dd = 0._r8
+            ELSEIF (a1 <= ar) THEN
+               IF (ar > 0._r8) THEN
+                  dd = vloc / ar
+               ELSE
+                  dd = 0._r8
+               ENDIF
+            ELSEIF (a0 >= ar) THEN
+               slope = da / h
+               denom = a0 + SQRT(MAX(a0*a0 + 2._r8 * slope * vloc, 0._r8))
+               IF (denom > 0._r8) THEN
+                  dd = 2._r8 * vloc / denom
+               ELSE
+                  dd = 0._r8
+               ENDIF
+            ELSE
+               dstar = ((ar - a0) / da) * h
+               vstar = ar * dstar
+               IF (vloc <= vstar) THEN
+                  dd = vloc / ar
+               ELSE
+                  vb    = vloc - vstar
+                  slope = da / h
+                  denom = ar + SQRT(MAX(ar*ar + 2._r8 * slope * vb, 0._r8))
+                  IF (denom > 0._r8) THEN
+                     dd = dstar + 2._r8 * vb / denom
+                  ELSE
+                     dd = dstar
+                  ENDIF
+               ENDIF
+            ENDIF
+            depth = this%rivhgt + this%flphgt(i-1) + dd
          ENDIF
       ENDIF
 
@@ -1450,28 +1576,54 @@ CONTAINS
    real(r8) :: volume
 
    ! Local Variables
-   real(r8) :: h, d
+   real(r8) :: flddph, ar, atop, h, d, a0, a1, da, dstar, db, dv
    integer  :: i
 
-      IF (depth <= this%rivhgt) THEN
-         volume = this%rivare * depth
+      IF (depth <= 0._r8) THEN
+         volume = 0._r8
+      ELSEIF (depth < this%rivhgt) THEN
+         volume = MAX(this%rivare, 0._r8) * depth
+      ELSEIF (depth == this%rivhgt) THEN
+         volume = this%rivstomax
       ELSE
+         flddph = depth - this%rivhgt
+         ar     = MAX(this%rivare, 0._r8)
+
          i = 1
          DO WHILE (i <= this%nlfp)
-            IF (depth > this%rivhgt+this%flphgt(i)) THEN
+            IF (flddph > this%flphgt(i)) THEN
                i = i + 1
             ELSE
                EXIT
             ENDIF
          ENDDO
 
-         d = depth - this%rivhgt - this%flphgt(i-1)
-         IF (i == this%nlfp+1) THEN
-            volume = this%rivstomax + this%flpstomax(this%nlfp) + d * this%flpaccare(this%nlfp)
+         d = MAX(flddph - this%flphgt(i-1), 0._r8)
+         IF (i == this%nlfp + 1) THEN
+            atop   = MAX(ar, this%flpaccare(this%nlfp))
+            volume = this%rivstomax + this%flpstomax(this%nlfp) + d * atop
          ELSE
-            h = this%flphgt(i)-this%flphgt(i-1)
-            volume = this%rivstomax + this%flpstomax(i-1) &
-               + (d/h*this%flparea(i)+2*this%flpaccare(i-1))*d*0.5
+            h  = MAX(this%flphgt(i) - this%flphgt(i-1), 0._r8)
+            a0 = this%flpaccare(i-1)
+            a1 = this%flpaccare(i)
+            da = this%flparea(i)
+
+            IF (h <= 0._r8 .or. d <= 0._r8) THEN
+               dv = 0._r8
+            ELSEIF (a1 <= ar) THEN
+               dv = ar * d
+            ELSEIF (a0 >= ar) THEN
+               dv = (a0 + 0.5_r8 * da * (d / h)) * d
+            ELSE
+               dstar = ((ar - a0) / da) * h
+               IF (d <= dstar) THEN
+                  dv = ar * d
+               ELSE
+                  db = d - dstar
+                  dv = ar * dstar + (ar + 0.5_r8 * da * (db / h)) * db
+               ENDIF
+            ENDIF
+            volume = this%rivstomax + this%flpstomax(i-1) + dv
          ENDIF
       ENDIF
 
@@ -1487,27 +1639,32 @@ CONTAINS
    real(r8) :: area
 
    ! Local Variables
-   real(r8) :: h, d
+   real(r8) :: flddph, h, d
    integer  :: i
 
       IF (depth <= this%rivhgt) THEN
-         area = 0.
+         area = 0._r8
       ELSE
+         flddph = depth - this%rivhgt
          i = 1
          DO WHILE (i <= this%nlfp)
-            IF (depth > this%rivhgt+this%flphgt(i)) THEN
+            IF (flddph > this%flphgt(i)) THEN
                i = i + 1
             ELSE
                EXIT
             ENDIF
          ENDDO
 
-         IF (i == this%nlfp+1) THEN
+         IF (i == this%nlfp + 1) THEN
             area = this%flpaccare(this%nlfp)
          ELSE
-            h = this%flphgt(i)-this%flphgt(i-1)
-            d = depth - this%rivhgt - this%flphgt(i-1)
-            area = this%flpaccare(i-1) + d/h * this%flparea(i)
+            h = this%flphgt(i) - this%flphgt(i-1)
+            d = flddph - this%flphgt(i-1)
+            IF (h > 0._r8) THEN
+               area = this%flpaccare(i-1) + (d / h) * this%flparea(i)
+            ELSE
+               area = this%flpaccare(i)
+            ENDIF
          ENDIF
       ENDIF
 

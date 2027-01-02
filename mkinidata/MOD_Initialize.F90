@@ -1620,6 +1620,9 @@ ENDIF
 #ifdef GridRiverLakeFlow
       IF (p_is_worker) THEN
          IF (numucat > 0) THEN
+            ! A schema-3 cold seed is bankfull. Zero inventory now means dry.
+            volwater_ucat = topo_rivstomax
+            volwater_ucat_valid = .true.
             wdsrf_ucat = topo_rivhgt
             veloc_riv  = 0
          ENDIF

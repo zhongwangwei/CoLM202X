@@ -450,6 +450,13 @@ MODULE MOD_Namelist
    logical  :: DEF_GridRiverLake_FloodFeedback = .false.
    real(r8) :: DEF_GridRiverLake_FloodInfiltMax = 5._r8
    logical  :: DEF_USE_LEVEE = .false.
+   ! e-folding timescale [s] for one-way gravity flap-gate / culvert drainage
+   ! from the protected floodplain pool (levsto) back to the river/unprotected
+   ! pool (volwater_ucat) when river stage drops below protected stage
+   ! (z_v < z_p, un-overtopped dual-pool regime). Default is 7 days (604800 s).
+   ! Set <= 0 to disable gravity drainage and recover a pure closed dual-pool
+   ! (useful for sensitivity tests).
+   real(r8) :: DEF_LEVEE_DRAIN_TAU = 604800._r8
    logical  :: DEF_USE_BIFURCATION = .false.
 
    ! ----- sediment module -----
@@ -1218,6 +1225,7 @@ MODULE MOD_Namelist
       logical :: volresv                          = .true.
       logical :: qresv_in                         = .true.
       logical :: qresv_out                        = .true.
+      logical :: resv_diag                        = .false.
 
       logical :: sedcon                           = .true.
       logical :: sedout                           = .true.
@@ -1382,6 +1390,7 @@ CONTAINS
       DEF_GridRiverLake_FloodFeedback,        &
       DEF_GridRiverLake_FloodInfiltMax,        &
       DEF_USE_LEVEE,                          &
+      DEF_LEVEE_DRAIN_TAU,                    &
       DEF_USE_BIFURCATION,                    &
 
       DEF_precip_phase_discrimination_scheme, &
@@ -1542,6 +1551,8 @@ CONTAINS
 #endif
          IF (.not. (DEF_GRIDBASED_ROUTING_MAX_DT > 0._r8 .and. DEF_GRIDBASED_ROUTING_MAX_DT < huge(1._r8))) &
             CALL CoLM_Stop ('DEF_GRIDBASED_ROUTING_MAX_DT must be finite and positive.')
+         IF (.not. (abs(DEF_LEVEE_DRAIN_TAU) < huge(1._r8))) &
+            CALL CoLM_Stop ('DEF_LEVEE_DRAIN_TAU must be finite.')
 #ifndef CaMa_Flood
          IF (DEF_CaMa_FloodFeedback) CALL CoLM_Stop ('CaMa feedback requires CaMa_Flood.')
 #endif
@@ -2244,6 +2255,7 @@ ENDIF
       CALL mpi_bcast (DEF_GridRiverLake_FloodFeedback        ,1   ,mpi_logical   ,p_address_master ,p_comm_glb ,p_err)
       CALL mpi_bcast (DEF_GridRiverLake_FloodInfiltMax       ,1   ,mpi_real8     ,p_address_master ,p_comm_glb ,p_err)
       CALL mpi_bcast (DEF_USE_LEVEE                          ,1   ,mpi_logical   ,p_address_master ,p_comm_glb ,p_err)
+      CALL mpi_bcast (DEF_LEVEE_DRAIN_TAU                    ,1   ,mpi_real8     ,p_address_master ,p_comm_glb ,p_err)
       CALL mpi_bcast (DEF_USE_BIFURCATION                    ,1   ,mpi_logical   ,p_address_master ,p_comm_glb ,p_err)
 
       CALL mpi_bcast (DEF_USE_SEDIMENT                       ,1   ,mpi_logical   ,p_address_master ,p_comm_glb ,p_err)
@@ -3042,6 +3054,7 @@ ENDIF
       CALL sync_hist_vars_one (DEF_hist_vars%volresv     , set_defaults)
       CALL sync_hist_vars_one (DEF_hist_vars%qresv_in    , set_defaults)
       CALL sync_hist_vars_one (DEF_hist_vars%qresv_out   , set_defaults)
+      CALL sync_hist_vars_one (DEF_hist_vars%resv_diag   , set_defaults, default_value=.false.)
 
       CALL sync_hist_vars_one (DEF_hist_vars%sedcon      , set_defaults)
       CALL sync_hist_vars_one (DEF_hist_vars%sedout      , set_defaults)

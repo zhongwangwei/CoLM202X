@@ -45,7 +45,7 @@ CONTAINS
 
    ! Local Variables
    logical,  allocatable :: filter_basic(:)
-   real(r8), allocatable :: vec_ucat(:), vec_grid(:), vec_inpm(:), vec_patch(:)
+   real(r8), allocatable :: vec_ucat(:), vec_grid(:), vec_patch(:)
    integer :: ilon, iblkme, iblk, jblk
 
 
@@ -77,11 +77,14 @@ CONTAINS
          allocate (a_discharge_pch  (numpatch))
          allocate (a_dis_rmth_pch   (numpatch))
          allocate (a_floodfrc_pch   (numpatch))
+      ELSE
+         allocate (a_floodfrc_pch(0))
       ENDIF
 
       allocate (acctime_resv (numresv))
       allocate (a_volresv    (numresv))
       allocate (a_qresv_in   (numresv))
+      allocate (a_qresv_runoff(numresv))
       allocate (a_qresv_out  (numresv))
 
       CALL flush_acc_fluxes_riverlake ()
@@ -105,7 +108,6 @@ CONTAINS
       IF (p_is_worker) THEN
          allocate (vec_ucat  (numucat ))
          allocate (vec_grid  (numinpm ))
-         allocate (vec_inpm  (numinpm ))
          allocate (vec_patch (numpatch))
 
          ! Patches excluding (type >= 99), virtual patches and thos forcing missed
@@ -182,24 +184,9 @@ CONTAINS
          CALL worker_push_data (allreduce_inpm, vec_grid, sum_rmth_area, fillvalue = spval)
       ENDIF
 
-      ! ----- 3) area covered by input matrix -----
-      IF (p_is_worker) THEN
-         IF (numucat > 0) vec_ucat = 1.
-         CALL worker_push_data (push_ucat2inpm, vec_ucat, vec_inpm, &
-            fillvalue = spval, mode = 'average')
-         CALL worker_remap_data_grid2pset (remap_patch2inpm, vec_inpm, vec_patch, &
-            fillvalue = spval, mode = 'average')
-
-         allocate (filter_inpm (numpatch))
-         IF (numpatch > 0) THEN
-            filter_inpm = filter_basic .and. (vec_patch /= spval)
-         ENDIF
-      ENDIF
-
-      IF (trim(histform) == 'Gridded') THEN
-         IF (p_is_io)  CALL allocate_block_data (ghist, sumarea_inpm)
-         CALL mp2g_hist%get_sumarea (sumarea_inpm, filter_inpm)
-      ENDIF
+      ! Eligibility is static. Current valid overlap is applied in write_flood_grid.
+      IF (p_is_worker) filter_inpm = filter_basic
+      IF (trim(histform) == 'Gridded' .and. p_is_io) CALL allocate_block_data (ghist, sumarea_inpm)
 
       ! ----- 4) mask of unit catchments with all upstreams in simulation region -----
       IF (p_is_worker) THEN
@@ -235,11 +222,70 @@ CONTAINS
 
       IF (allocated (vec_ucat    )) deallocate (vec_ucat    )
       IF (allocated (vec_grid    )) deallocate (vec_grid    )
-      IF (allocated (vec_inpm    )) deallocate (vec_inpm    )
       IF (allocated (vec_patch   )) deallocate (vec_patch   )
       IF (allocated (filter_basic)) deallocate (filter_basic)
 
    END SUBROUTINE hist_grid_riverlake_init
+
+   !---------------------------------------
+   SUBROUTINE write_flood_history ()
+
+   USE MOD_Namelist,              only: DEF_hist_vars
+   USE MOD_Grid_RiverLakeNetwork, only: numucat, numinpm, topo_area, push_ucat2inpm, remap_patch2inpm
+   USE MOD_Grid_RiverLakeHistRoute, only: route_hist_write_ucat
+   USE MOD_WorkerPushData,        only: worker_push_data, worker_remap_data_grid2pset
+   USE MOD_SPMD_Task,             only: p_is_worker, CoLM_stop
+   USE MOD_Vars_Global,           only: spval
+   USE, INTRINSIC :: ieee_arithmetic, only: ieee_is_finite
+   IMPLICIT NONE
+
+   real(r8), allocatable :: wet(:), fraction(:), support(:), grid(:), weights(:), patch_weights(:)
+   integer :: i
+
+      IF (.not. (DEF_hist_vars%floodarea .or. DEF_hist_vars%floodfrc)) RETURN
+      allocate (wet(numucat), fraction(numucat))
+      wet = spval
+      fraction = spval
+      IF (p_is_worker) THEN
+         ! Keep the time integral intact. Missing area is never a dry observation.
+         DO i = 1, numucat
+            IF (.not. all(ieee_is_finite([acctime_ucat(i), topo_area(i), a_floodarea(i)]))) CYCLE
+            IF (acctime_ucat(i) <= 0._r8 .or. topo_area(i) <= 0._r8 .or. a_floodarea(i) == spval) CYCLE
+            wet(i) = a_floodarea(i) / acctime_ucat(i)
+            fraction(i) = wet(i) / topo_area(i)
+            IF (fraction(i) < 0._r8 .or. fraction(i) > 1._r8 + 1.e-10_r8) &
+               CALL CoLM_stop('Flood history outside unit catchment area')
+         ENDDO
+
+         ! Same two overlap averages, with explicit denominators so zero
+         ! support and a valid zero numerator remain distinguishable.
+         allocate (support(numucat), grid(numinpm), weights(numinpm), patch_weights(size(a_floodfrc_pch)))
+         support = merge(1._r8, spval, fraction /= spval)
+         grid = spval
+         weights = spval
+         CALL worker_push_data(push_ucat2inpm, fraction, grid, fillvalue=spval, mode='sum')
+         CALL worker_push_data(push_ucat2inpm, support, weights, fillvalue=spval, mode='sum')
+         WHERE (weights > 0._r8)
+            grid = grid / weights
+         ELSEWHERE
+            grid = spval
+         END WHERE
+         weights = merge(1._r8, spval, grid /= spval)
+         CALL worker_remap_data_grid2pset(remap_patch2inpm, grid, a_floodfrc_pch, fillvalue=spval, mode='sum')
+         CALL worker_remap_data_grid2pset(remap_patch2inpm, weights, patch_weights, fillvalue=spval, mode='sum')
+         WHERE (patch_weights > 0._r8)
+            a_floodfrc_pch = a_floodfrc_pch / patch_weights
+         ELSEWHERE
+            a_floodfrc_pch = spval
+         END WHERE
+      ENDIF
+
+      IF (DEF_hist_vars%floodarea) CALL route_hist_write_ucat(wet, 'f_floodarea', &
+         longname='time mean inundated footprint in unit catchment', units='m^2')
+      IF (DEF_hist_vars%floodfrc) CALL route_hist_write_ucat(fraction, 'f_floodfrc', &
+         longname='time mean inundated footprint divided by unit catchment area', units='1')
+
+   END SUBROUTINE write_flood_history
 
    !---------------------------------------
    SUBROUTINE hist_grid_riverlake_out (file_hist, histform, idate, itime_in_file, is_first_in_file)
@@ -250,6 +296,7 @@ CONTAINS
    USE MOD_WorkerPushData
    USE MOD_Grid_RiverLakeNetwork
    USE MOD_Grid_Reservoir
+   USE MOD_Grid_RiverLakeTimeVars, only: volresv
    USE MOD_Vector_ReadWrite
    USE MOD_Grid_RiverLakeHistRoute
    USE MOD_HistGridded
@@ -273,14 +320,13 @@ CONTAINS
 
    real(r8), allocatable :: acc_vec_grid    (:)
    real(r8), allocatable :: bifflw_local    (:,:)
-   real(r8), allocatable :: a_floodfrc_ucat (:)  ! flooded area fraction
    real(r8), allocatable :: levsto_local    (:)
    real(r8), allocatable :: levdph_local    (:)
    real(r8), allocatable :: bifout_local    (:)
    real(r8), allocatable :: volresv_local   (:)
    real(r8), allocatable :: qresv_in_local  (:)
    real(r8), allocatable :: qresv_out_local (:)
-   real(r8), allocatable :: a_floodfrc_inpm (:)  ! flooded area fraction
+   real(r8), allocatable :: resv_diag_local (:)
    real(r8) :: window_seconds
 
       i = len_trim (file_hist)
@@ -301,18 +347,18 @@ CONTAINS
          IF (trim(histform) == 'Gridded') THEN
             CALL hist_write_var_real8_2d ( &
                file_hist, 'mask_complete_upstream_regird', ghist, -1, allups_mask_grid, compress = 1,   &
-               longname = 'Mask of grids with all upstream located in simulation region', units = '100%')
+               longname = 'Mask of grids with all upstream located in simulation region', units = '1')
 #ifdef UNSTRUCTURED
          ELSE
             CALL aggregate_to_vector_and_write_2d ( &
                allups_mask_pch, file_hist, 'mask_complete_upstream_regird', -1, filter_ucat,            &
-               longname = 'Mask of grids with all upstream located in simulation region', units = '100%')
+               longname = 'Mask of grids with all upstream located in simulation region', units = '1')
 #endif
          ENDIF
 
          CALL route_hist_write_ucat (allups_mask_ucat, 'mask_complete_upstream', &
             longname = 'Mask of grids with all upstream located in simulation region', &
-            units = '100%', &
+            units = '1', &
             no_time = .true.)
       ENDIF
 
@@ -408,49 +454,7 @@ CONTAINS
             units = 'm^3/s')
       ENDIF
 
-      IF (DEF_hist_vars%floodfrc) THEN
-
-         IF (p_is_worker) THEN
-
-            IF (numucat > 0) THEN
-               WHERE (acctime_ucat > 0._r8)
-                  a_floodarea = a_floodarea / acctime_ucat
-               ELSE WHERE
-                  a_floodarea = spval
-               END WHERE
-            ENDIF
-
-            IF (numucat > 0) THEN
-               allocate (a_floodfrc_ucat (numucat))
-               WHERE (topo_area > 0 .and. a_floodarea /= spval)
-                  a_floodfrc_ucat = a_floodarea / topo_area
-               ELSE WHERE
-                  a_floodfrc_ucat = spval
-               END WHERE
-            ELSE
-               allocate (a_floodfrc_ucat (0))
-            ENDIF
-
-            allocate (a_floodfrc_inpm (numinpm))
-
-            CALL worker_push_data (push_ucat2inpm, a_floodfrc_ucat, a_floodfrc_inpm, &
-               fillvalue = spval, mode = 'average')
-
-            CALL worker_remap_data_grid2pset (remap_patch2inpm, a_floodfrc_inpm, a_floodfrc_pch, &
-               fillvalue = spval, mode = 'average')
-         ELSE
-            allocate (a_floodfrc_ucat (0))
-         ENDIF
-
-         CALL route_hist_write_ucat (a_floodarea, 'f_floodarea', &
-            longname = 'flooded area', &
-            units = 'm^2')
-
-         CALL route_hist_write_ucat (a_floodfrc_ucat, 'f_floodfrc', &
-            longname = 'flooded area fraction', &
-            units = '1')
-
-      ENDIF
+      CALL write_flood_history ()
 
       IF (p_is_worker) THEN
          IF (numucat > 0) THEN
@@ -511,7 +515,7 @@ CONTAINS
             units = 'm^3')
 
          CALL route_hist_write_ucat (levdph_local, 'f_levdph', &
-            longname = 'water depth in levee-protected area', &
+            longname = 'protected water level above bank (dry samples contribute zero)', &
             units = 'm')
 
          deallocate (levsto_local)
@@ -571,8 +575,6 @@ CONTAINS
          ENDIF
       ENDIF
 
-      IF (allocated (a_floodfrc_ucat)) deallocate (a_floodfrc_ucat)
-      IF (allocated (a_floodfrc_inpm)) deallocate (a_floodfrc_inpm)
       IF (allocated (acc_vec_grid   )) deallocate (acc_vec_grid   )
 
 #ifdef MaterialTransport
@@ -586,7 +588,7 @@ CONTAINS
             IF (DEF_hist_vars%volresv) THEN
                IF (p_is_worker .and. numresv > 0) THEN
                   allocate (volresv_local (numresv))
-                  WHERE (acctime_resv > 0)
+                  WHERE (acctime_resv > 0._r8)
                      volresv_local = a_volresv / acctime_resv
                   ELSEWHERE
                      volresv_local = spval
@@ -596,15 +598,15 @@ CONTAINS
                ENDIF
 
                CALL route_hist_write_resv (volresv_local, 'volresv', &
-                  longname = 'reservoir water volume', units = 'm^3')
+                  longname = 'time-mean reservoir water volume', units = 'm^3')
                deallocate (volresv_local)
             ENDIF
 
             IF (DEF_hist_vars%qresv_in) THEN
                IF (p_is_worker .and. numresv > 0) THEN
                   allocate (qresv_in_local (numresv))
-                  WHERE (acctime_resv > 0)
-                     qresv_in_local = a_qresv_in / acctime_resv
+                  WHERE (acctime_resv > 0._r8)
+                     qresv_in_local = (a_qresv_in + a_qresv_runoff) / acctime_resv
                   ELSEWHERE
                      qresv_in_local = spval
                   END WHERE
@@ -613,14 +615,23 @@ CONTAINS
                ENDIF
 
                CALL route_hist_write_resv (qresv_in_local, 'qresv_in', &
-                  longname = 'reservoir inflow', units = 'm^3/s')
+                  longname = 'time-mean total reservoir inflow including local runoff', units = 'm^3/s')
+               IF (p_is_worker .and. numresv > 0) THEN
+                  WHERE (acctime_resv > 0._r8)
+                     qresv_in_local = a_qresv_runoff / acctime_resv
+                  ELSEWHERE
+                     qresv_in_local = spval
+                  END WHERE
+               ENDIF
+               CALL route_hist_write_resv (qresv_in_local, 'qresv_runoff', &
+                  longname = 'time-mean local runoff component of qresv_in', units = 'm^3/s')
                deallocate (qresv_in_local)
             ENDIF
 
             IF (DEF_hist_vars%qresv_out) THEN
                IF (p_is_worker .and. numresv > 0) THEN
                   allocate (qresv_out_local (numresv))
-                  WHERE (acctime_resv > 0)
+                  WHERE (acctime_resv > 0._r8)
                      qresv_out_local = a_qresv_out / acctime_resv
                   ELSEWHERE
                      qresv_out_local = spval
@@ -630,8 +641,44 @@ CONTAINS
                ENDIF
 
                CALL route_hist_write_resv (qresv_out_local, 'qresv_out', &
-                  longname = 'reservoir outflow', units = 'm^3/s')
+                  longname = 'time-mean reservoir outflow', units = 'm^3/s')
                deallocate (qresv_out_local)
+            ENDIF
+
+            IF (DEF_hist_vars%resv_diag) THEN
+               IF (p_is_worker .and. numresv > 0) THEN
+                  allocate (resv_diag_local (numresv))
+                  IF (allocated(volresv)) THEN
+                     WHERE (acctime_resv > 0._r8 .and. volresv /= spval)
+                        resv_diag_local = volresv
+                     ELSEWHERE
+                        resv_diag_local = spval
+                     END WHERE
+                  ELSE
+                     resv_diag_local = spval
+                  ENDIF
+               ELSE
+                  allocate (resv_diag_local (0))
+               ENDIF
+               CALL route_hist_write_resv (resv_diag_local, 'volresv_inst', &
+                  longname = 'instantaneous reservoir water volume at end of history window', units = 'm^3')
+
+               IF (p_is_worker .and. numresv > 0) THEN
+                  resv_diag_local = max(acctime_resv, 0._r8)
+               ENDIF
+               CALL route_hist_write_resv (resv_diag_local, 'resv_acctime', &
+                  longname = 'accumulated active reservoir routing time in history window', units = 's')
+
+               IF (p_is_worker .and. numresv > 0) THEN
+                  WHERE (acctime_resv > 0._r8)
+                     resv_diag_local = a_qresv_in / acctime_resv
+                  ELSEWHERE
+                     resv_diag_local = spval
+                  END WHERE
+               ENDIF
+               CALL route_hist_write_resv (resv_diag_local, 'qresv_in_ups', &
+                  longname = 'time-mean upstream channel inflow component of qresv_in', units = 'm^3/s')
+               deallocate (resv_diag_local)
             ENDIF
 
          ENDIF
@@ -674,6 +721,7 @@ CONTAINS
             acctime_resv (:) = 0.
             a_volresv    (:) = 0.
             a_qresv_in   (:) = 0.
+            a_qresv_runoff(:) = 0._r8
             a_qresv_out  (:) = 0.
          ENDIF
 
@@ -723,6 +771,7 @@ CONTAINS
       IF (allocated(acctime_resv    )) deallocate (acctime_resv    )
       IF (allocated(a_volresv       )) deallocate (a_volresv       )
       IF (allocated(a_qresv_in      )) deallocate (a_qresv_in      )
+      IF (allocated(a_qresv_runoff  )) deallocate (a_qresv_runoff  )
       IF (allocated(a_qresv_out     )) deallocate (a_qresv_out     )
 
       IF (allocated(lon_ucat        )) deallocate (lon_ucat        )

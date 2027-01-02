@@ -6,11 +6,25 @@ MODULE MOD_Grid_RiverLakeLevee
 ! DESCRIPTION:
 !
 !   Levee (flood protection) module for grid-based river-lake routing.
-!   Ported from CaMa-Flood v4 levee scheme (Zhao et al., 2025, WRR).
+!   Geometry is ported from CaMa-Flood v4 (Zhao et al., 2025, WRR) and unified
+!   directly onto CoLM's Scheme C hypsometric curve:
+!      S(h) = A_r * H + integral_0^h max(A_r, A_f(z)) dz
+!   so below-base (Case 1) and fully submerged (Case 4) states match CTL
+!   identically with zero curve duplication.
 !
-!   Splits floodplain storage into protected (behind levee) and unprotected
-!   (river-side) zones. Water only enters the protected zone when the levee
-!   is overtopped.
+!   Storage evolution uses an independent dual-pool formulation:
+!      - visible pool  V = volwater_ucat (river channel + unprotected side)
+!      - protected pool P = levsto       (behind levee crest)
+!   coupled with one-way gravity flap-gate / culvert drainage (P -> V only
+!   when river stage drops below protected stage, z_v < z_p, with e-folding
+!   timescale DEF_LEVEE_DRAIN_TAU). Compared with CaMa-Flood's instantaneous
+!   single-pool equilibrium (levee_fldstg), this:
+!      1. eliminates unphysical uphill siphoning of overland bifurcation
+!         inflow into a higher-stage river below the crest (L x B interaction);
+!      2. avoids uphill forced pumping of protected floodwater during recession;
+!      3. prevents permanent multi-year protected-side ponding ("bathtub")
+!         when two-way FloodFeedback is disabled.
+!   Setting DEF_LEVEE_DRAIN_TAU <= 0 recovers a pure closed dual-pool.
 !
 ! Created by CoLM team, March 2026
 !-------------------------------------------------------------------------------------
@@ -30,20 +44,24 @@ MODULE MOD_Grid_RiverLakeLevee
    real(r8), allocatable :: levee_bassto  (:)   ! storage at levee base [m^3]
    real(r8), allocatable :: levee_topsto  (:)   ! storage at levee crest, river-side [m^3]
    real(r8), allocatable :: levee_filsto  (:)   ! storage when both sides filled to crest [m^3]
-   real(r8), allocatable :: levee_fldstomax(:,:) ! total storage at each floodplain layer top [m^3]
-   real(r8), allocatable :: levee_fldgrd  (:,:) ! floodplain layer slope [m/m]
+   real(r8), allocatable :: levee_unprot_area (:) ! effective river-side surface area max(f_lev*A_c, A_r) [m^2]
+   real(r8), allocatable :: levee_prot_h0     (:) ! elevation above bankfull where A_f_curve reaches levee_unprot_area [m]
+   integer,  allocatable :: levee_prot_ilev   (:) ! first layer index where flpaccare(j) > levee_unprot_area
 
    ! ----- State variables -----
    real(r8), allocatable :: levsto        (:)   ! protected-side water storage [m^3]
 
    ! ----- Diagnostic -----
-   real(r8), allocatable :: levdph        (:)   ! protected-side water depth [m]
+   real(r8), allocatable :: levdph        (:)   ! protected stage above bank [m], 0 if dry
 
+   PUBLIC :: levee_unprot_area, levee_prot_h0, levee_hgt, levee_wet_areas
    PUBLIC :: levee_bashgt
    PUBLIC :: has_levee, levsto, levdph
    PUBLIC :: levee_init
    PUBLIC :: read_levee_restart
    PUBLIC :: levee_fldstg
+   PUBLIC :: levee_dual_pool_diag
+   PUBLIC :: levee_restore_dual_pool
    PUBLIC :: levee_apply_protected_flux
    PUBLIC :: levee_repartition_storage
    PUBLIC :: levee_visible_volume_from_stage
@@ -52,39 +70,40 @@ MODULE MOD_Grid_RiverLakeLevee
 CONTAINS
 
    ! =========================================================================
-   SUBROUTINE allocate_levee_arrays (ncell, max_nlfp)
+   SUBROUTINE allocate_levee_arrays (ncell)
    ! =========================================================================
 
    IMPLICIT NONE
 
    integer, intent(in) :: ncell
-   integer, intent(in) :: max_nlfp
 
-      allocate (has_levee      (ncell))
-      allocate (levee_frc      (ncell))
-      allocate (levee_hgt      (ncell))
-      allocate (levee_dst      (ncell))
-      allocate (levee_bashgt   (ncell))
-      allocate (levee_bassto   (ncell))
-      allocate (levee_topsto   (ncell))
-      allocate (levee_filsto   (ncell))
-      allocate (levee_fldstomax(max_nlfp, ncell))
-      allocate (levee_fldgrd   (max_nlfp, ncell))
-      allocate (levsto         (ncell))
-      allocate (levdph         (ncell))
+      allocate (has_levee         (ncell))
+      allocate (levee_frc         (ncell))
+      allocate (levee_hgt         (ncell))
+      allocate (levee_dst         (ncell))
+      allocate (levee_bashgt      (ncell))
+      allocate (levee_bassto      (ncell))
+      allocate (levee_topsto      (ncell))
+      allocate (levee_filsto      (ncell))
+      allocate (levee_unprot_area (ncell))
+      allocate (levee_prot_h0     (ncell))
+      allocate (levee_prot_ilev   (ncell))
+      allocate (levsto            (ncell))
+      allocate (levdph            (ncell))
 
-      has_levee       = .false.
-      levee_frc       = 1._r8
-      levee_hgt       = 0._r8
-      levee_dst       = 0._r8
-      levee_bashgt    = 0._r8
-      levee_bassto    = 0._r8
-      levee_topsto    = 0._r8
-      levee_filsto    = 0._r8
-      levee_fldstomax = 0._r8
-      levee_fldgrd    = 0._r8
-      levsto          = 0._r8
-      levdph          = 0._r8
+      has_levee         = .false.
+      levee_frc         = 1._r8
+      levee_hgt         = 0._r8
+      levee_dst         = 0._r8
+      levee_bashgt      = 0._r8
+      levee_bassto      = 0._r8
+      levee_topsto      = 0._r8
+      levee_filsto      = 0._r8
+      levee_unprot_area = 0._r8
+      levee_prot_h0     = 0._r8
+      levee_prot_ilev   = 1
+      levsto            = 0._r8
+      levdph            = 0._r8
 
    END SUBROUTINE allocate_levee_arrays
 
@@ -93,35 +112,29 @@ CONTAINS
    ! =========================================================================
 
    USE MOD_Namelist,              only: DEF_USE_LEVEE
-   USE MOD_Grid_RiverLakeNetwork, only: numucat, topo_rivlen, topo_rivwth, &
-      topo_area, topo_rivstomax, floodplain_curve, levee_frc_data, levee_hgt_data, lake_type
+   USE MOD_Grid_RiverLakeNetwork, only: numucat, topo_rivlen, topo_area, &
+      floodplain_curve, levee_frc_data, levee_hgt_data, lake_type
    IMPLICIT NONE
 
    ! Local variables
-   integer  :: i, j, ilev, nlfp, max_nlfp
-   real(r8) :: rivlen, rivwth, catarea, dwth_inc
-   real(r8) :: dhgtpre, dwth_fil, dwth_add, fldgrd, dhgtdif
-   real(r8) :: dhgtnow, dsto_fil, dsto_add
-   integer  :: n_levee_resv_clash
-   logical  :: invalid_levee_input
+   integer  :: i, ilev, ip, nlfp
+   real(r8) :: rivlen, catarea, a0, da, dh, frac
+   integer  :: n_levee_resv_clash, n_no_prot_area
+   integer  :: below_base
 
       IF (allocated(has_levee)) CALL levee_final()
 
       IF (.not. p_is_worker) THEN
-         CALL allocate_levee_arrays (0, 0)
+         CALL allocate_levee_arrays (0)
          RETURN
       ENDIF
 
       IF (numucat <= 0) THEN
-         CALL allocate_levee_arrays (0, 0)
+         CALL allocate_levee_arrays (0)
          RETURN
       ENDIF
 
-      max_nlfp = 0
-      DO i = 1, numucat
-         max_nlfp = MAX(max_nlfp, floodplain_curve(i)%nlfp)
-      ENDDO
-      CALL allocate_levee_arrays (numucat, max_nlfp)
+      CALL allocate_levee_arrays (numucat)
 
       ! When LEVEE is disabled, leave arrays at the inert default state set by
       ! allocate_levee_arrays (has_levee=.false. everywhere). Downstream guards
@@ -135,21 +148,12 @@ CONTAINS
 
       ! --- Validate ---
       DO i = 1, numucat
-         invalid_levee_input = .false.
-         IF (.not. ieee_is_finite(levee_hgt(i))) THEN
-            invalid_levee_input = .true.
-         ELSEIF (.not. ieee_is_finite(levee_frc(i))) THEN
-            invalid_levee_input = .true.
-         ELSEIF (levee_hgt(i) <= 0._r8) THEN
-            invalid_levee_input = .true.
-         ELSEIF (levee_frc(i) >= 1._r8 .or. levee_frc(i) < 0._r8) THEN
-            invalid_levee_input = .true.
-         ENDIF
-         IF (invalid_levee_input) THEN
-            levee_hgt(i) = 0._r8
-            levee_frc(i) = 1._r8
-         ENDIF
-         levee_frc(i) = max(0._r8, min(1._r8, levee_frc(i)))
+         IF (.not. ieee_is_finite(levee_hgt(i)) .or. .not. ieee_is_finite(levee_frc(i))) &
+            CALL CoLM_stop('Nonfinite levee geometry')
+         IF (levee_hgt(i) < 0._r8 .or. levee_hgt(i) >= 1.e19_r8 .or. &
+             levee_frc(i) < 0._r8 .or. levee_frc(i) > 1._r8) CALL CoLM_stop('Invalid levee geometry')
+         ! Input convention: zero height or no protected fraction means inactive.
+         IF (levee_hgt(i) == 0._r8) levee_frc(i) = 1._r8
       ENDDO
 
       has_levee = (levee_frc < 1.0_r8)
@@ -182,280 +186,352 @@ CONTAINS
          ENDIF
       ENDIF
 
-      ! --- Build a CaMa-compatible total storage curve.
-      ! Network flpstomax is floodplain-only; levee thresholds need river
-      ! storage plus the river-width prism above bankfull.
-      DO i = 1, numucat
-         nlfp    = floodplain_curve(i)%nlfp
-         rivlen  = topo_rivlen(i)
-         rivwth  = topo_rivwth(i)
-         catarea = topo_area(i)
-
-         IF (rivlen <= 0._r8 .or. nlfp <= 0 .or. catarea <= 0._r8) CYCLE
-
-         dwth_inc = catarea / (rivlen * nlfp)
-         dsto_fil = floodplain_curve(i)%rivstomax
-         dhgtpre  = 0._r8
-
-         DO j = 1, nlfp
-            dhgtnow = floodplain_curve(i)%flphgt(j) - dhgtpre
-            IF (dhgtnow > 0._r8 .and. dwth_inc > 0._r8) THEN
-               levee_fldgrd(j, i) = dhgtnow / dwth_inc
-            ELSE
-               levee_fldgrd(j, i) = 0._r8
-               dhgtnow = 0._r8
-            ENDIF
-
-            dsto_add = (rivwth + dwth_inc * (real(j, r8) - 0.5_r8)) * dhgtnow * rivlen
-            levee_fldstomax(j, i) = dsto_fil + dsto_add
-            dsto_fil = levee_fldstomax(j, i)
-            dhgtpre  = floodplain_curve(i)%flphgt(j)
-         ENDDO
-      ENDDO
-
-      ! --- Derive parameters for levee cells ---
+      ! --- Derive parameters for levee cells directly from the unified
+      ! floodplain_curve (Scheme C, Path C1) so Case 1 and Case 4 match CTL
+      ! identically with zero curve duplication. ---
+      below_base = 0
+      n_no_prot_area = 0
       DO i = 1, numucat
          IF (.not. has_levee(i)) CYCLE
 
          nlfp    = floodplain_curve(i)%nlfp
          rivlen  = topo_rivlen(i)
-         rivwth  = topo_rivwth(i)
          catarea = topo_area(i)
 
-         IF (rivlen <= 0. .or. nlfp <= 0 .or. catarea <= 0.) THEN
-            has_levee(i) = .false.
+         IF (rivlen <= 0._r8 .or. nlfp <= 0 .or. catarea <= 0._r8) CALL CoLM_stop('Invalid levee support')
+
+         levee_unprot_area(i) = MAX(levee_frc(i) * catarea, MAX(floodplain_curve(i)%rivare, 0._r8))
+         IF (levee_unprot_area(i) >= catarea) THEN
+            ! No protected area remains once the river-side footprint reaches catarea.
+            has_levee(i)         = .false.
+            levee_frc(i)         = 1._r8
+            levee_hgt(i)         = 0._r8
+            levee_unprot_area(i) = catarea
+            levsto(i)            = 0._r8
+            levdph(i)            = 0._r8
+            n_no_prot_area       = n_no_prot_area + 1
             CYCLE
          ENDIF
 
-         ! Distance from river center to levee
          levee_dst(i) = levee_frc(i) * (catarea / rivlen)
 
-         ! Width of each floodplain layer
-         dwth_inc = catarea / (rivlen * nlfp)
-
-         ! Which floodplain layer contains the levee
-         ilev = INT(levee_frc(i) * nlfp) + 1
-         ilev = MIN(MAX(ilev, 1), nlfp)
-
-         ! Levee base height: interpolate within floodplain layer
-         IF (ilev >= 2) THEN
-            dhgtpre  = floodplain_curve(i)%flphgt(ilev-1)
-            dwth_fil = dwth_inc * (ilev - 1)
+         ! Levee base height on the hypsometric curve
+         ilev = MIN(MAX(INT(levee_frc(i) * nlfp) + 1, 1), nlfp)
+         a0   = floodplain_curve(i)%flpaccare(ilev-1)
+         da   = floodplain_curve(i)%flparea(ilev)
+         dh   = MAX(floodplain_curve(i)%flphgt(ilev) - floodplain_curve(i)%flphgt(ilev-1), 0._r8)
+         IF (da > 0._r8) THEN
+            frac = MIN(MAX((levee_frc(i) * catarea - a0) / da, 0._r8), 1._r8)
          ELSE
-            dhgtpre  = 0.
-            dwth_fil = 0.
+            frac = 0._r8
          ENDIF
-
-         dwth_add = levee_dst(i) - dwth_fil
-         dwth_add = MAX(dwth_add, 0._r8)
-
-         fldgrd = levee_fldgrd(ilev, i)
-
-         levee_bashgt(i) = dhgtpre + dwth_add * fldgrd
+         levee_bashgt(i) = floodplain_curve(i)%flphgt(ilev-1) + frac * dh
 
          ! Ensure levee crest >= base
+         ! C1 treats a crest below local terrain as zero exposed barrier.
+         IF (levee_hgt(i) < levee_bashgt(i)) below_base = below_base + 1
          levee_hgt(i) = MAX(levee_hgt(i), levee_bashgt(i))
 
-         ! Storage at levee base (river + floodplain layers up to levee position)
-         IF (ilev >= 2) THEN
-            dsto_fil = levee_fldstomax(ilev-1, i)
+         ! Height above bankfull where A_f_curve(z) reaches levee_unprot_area(i).
+         ! Equals levee_bashgt(i) when f_lev*A_c >= A_r, and lies above it when
+         ! f_lev*A_c < A_r (protecting exact continuity of Case 3).
+         IF (levee_unprot_area(i) >= floodplain_curve(i)%flpaccare(nlfp)) THEN
+            levee_prot_ilev(i) = nlfp + 1
+            levee_prot_h0(i)   = floodplain_curve(i)%flphgt(nlfp)
          ELSE
-            dsto_fil = floodplain_curve(i)%rivstomax
+            ip = 1
+            DO WHILE (ip < nlfp)
+               IF (floodplain_curve(i)%flpaccare(ip) <= levee_unprot_area(i)) THEN
+                  ip = ip + 1
+               ELSE
+                  EXIT
+               ENDIF
+            ENDDO
+            levee_prot_ilev(i) = ip
+            a0 = floodplain_curve(i)%flpaccare(ip-1)
+            da = floodplain_curve(i)%flparea(ip)
+            dh = MAX(floodplain_curve(i)%flphgt(ip) - floodplain_curve(i)%flphgt(ip-1), 0._r8)
+            IF (da > 0._r8) THEN
+               frac = MIN(MAX((levee_unprot_area(i) - a0) / da, 0._r8), 1._r8)
+            ELSE
+               frac = 0._r8
+            ENDIF
+            levee_prot_h0(i) = floodplain_curve(i)%flphgt(ip-1) + frac * dh
          ENDIF
-         levee_bassto(i) = dsto_fil
 
-         IF (dwth_add > 0._r8 .and. fldgrd > 0._r8) THEN
-            levee_bassto(i) = dsto_fil &
-               + (dwth_add*0.5 + dwth_fil + rivwth) * (dwth_add * fldgrd) * rivlen
-         ENDIF
-
-         ! Storage at levee crest (river-side only)
-         dhgtdif = levee_hgt(i) - levee_bashgt(i)
-         levee_topsto(i) = levee_bassto(i) &
-            + (levee_dst(i) + rivwth) * dhgtdif * rivlen
-
-         ! Storage when both sides are filled to the levee crest.
-         levee_filsto(i) = levee_total_volume_from_depth(i, floodplain_curve(i)%rivhgt + levee_hgt(i))
+         ! Storage thresholds derived directly from the unified curve
+         levee_bassto(i) = floodplain_curve(i)%volume(floodplain_curve(i)%rivhgt + levee_bashgt(i))
+         levee_topsto(i) = levee_bassto(i) + levee_unprot_area(i) * (levee_hgt(i) - levee_bashgt(i))
+         levee_filsto(i) = floodplain_curve(i)%volume(floodplain_curve(i)%rivhgt + levee_hgt(i))
 
          ! Ensure monotonicity: bassto <= topsto <= filsto
-         levee_topsto(i) = MAX(levee_topsto(i), levee_bassto(i))
+         IF (levee_filsto(i) < levee_topsto(i) - 64._r8*epsilon(1._r8)*levee_topsto(i)) &
+            CALL CoLM_stop('C1 crest storage smaller than river-side storage')
+         ! At/below h0 the protected integral is identically zero.
+         IF (levee_hgt(i) <= levee_prot_h0(i)) levee_filsto(i) = levee_topsto(i)
          levee_filsto(i) = MAX(levee_filsto(i), levee_topsto(i))
 
       ENDDO
 
+      IF (n_no_prot_area > 0) write(*,'(A,I0,A,I0,A)') &
+         'INFO levee_init: disabled levee on ', n_no_prot_area, ' of ', numucat, &
+         ' cell(s) where max(levee_frc*topo_area, rivare) >= topo_area.'
+      IF (below_base > 0) write(*,*) 'C1 worker: crests below terrain (zero exposed height): ', below_base
    END SUBROUTINE levee_init
 
 
    ! =========================================================================
+   SUBROUTINE levee_wet_areas (i, depth, p, stage, river_wet, protected_wet, mean_depth)
+   ! Topographic footprints [m2], not hydraulic storage derivatives.
+   USE MOD_Grid_RiverLakeNetwork, only: floodplain_curve
+   integer, intent(in) :: i
+   real(r8), intent(in) :: depth, p, stage
+   real(r8), intent(out) :: river_wet, protected_wet
+   real(r8), intent(out), optional :: mean_depth
+
+      river_wet = floodplain_curve(i)%floodarea(depth)
+      protected_wet = 0._r8
+      IF (has_levee(i)) THEN
+         river_wet = min(river_wet, levee_unprot_area(i))
+         IF (p > 0._r8) protected_wet = max(0._r8, &
+            floodplain_curve(i)%floodarea(floodplain_curve(i)%rivhgt + stage) - levee_unprot_area(i))
+      ENDIF
+      IF (present(mean_depth)) THEN
+         mean_depth = 0._r8
+         IF (protected_wet > 0._r8) mean_depth = p / protected_wet
+      ENDIF
+   END SUBROUTINE levee_wet_areas
+
+
+   ! =========================================================================
+   FUNCTION levee_river_stage_from_vol (i, vol_visible) RESULT(wdsrf)
+   ! River + unprotected-side water depth [m] for an independent visible pool.
+   USE MOD_Grid_RiverLakeNetwork, only: floodplain_curve
+   IMPLICIT NONE
+
+   integer,  intent(in) :: i
+   real(r8), intent(in) :: vol_visible
+   real(r8)             :: wdsrf
+   real(r8)             :: v_eff
+
+      v_eff = MAX(vol_visible, 0._r8)
+      IF (.not. has_levee(i) .or. v_eff <= levee_bassto(i)) THEN
+         wdsrf = floodplain_curve(i)%depth(v_eff)
+      ELSE
+         wdsrf = floodplain_curve(i)%rivhgt + levee_bashgt(i) &
+            + (v_eff - levee_bassto(i)) / levee_unprot_area(i)
+      ENDIF
+
+   END FUNCTION levee_river_stage_from_vol
+
+
+   ! =========================================================================
+   FUNCTION levee_protected_stage_from_vol (i, vol_prot) RESULT(stage_prot)
+   ! Protected-side water stage above bankfull [m] for storage vol_prot [m^3],
+   ! inverting A_prot(z) = max(A_f_curve(z) - levee_unprot_area(i), 0).
+   ! Intentionally unclamped above levee_hgt so Case C / apply_protected_flux
+   ! remain exact before spillback.
+   USE MOD_Grid_RiverLakeNetwork, only: floodplain_curve
+   IMPLICIT NONE
+
+   integer,  intent(in) :: i
+   real(r8), intent(in) :: vol_prot
+   real(r8)             :: stage_prot
+
+   real(r8) :: v_rem, z_lo, z_hi, dh, a_prot_lo, a_prot_hi, dv_layer
+   real(r8) :: da_seg, slope_a, denom, dz, a_prot_top
+   integer  :: j, nlfp
+   logical  :: found_layer
+
+      IF (vol_prot <= 0._r8) THEN
+         stage_prot = 0._r8
+         RETURN
+      ENDIF
+
+      nlfp        = floodplain_curve(i)%nlfp
+      v_rem       = vol_prot
+      z_lo        = levee_prot_h0(i)
+      a_prot_lo   = 0._r8
+      j           = levee_prot_ilev(i)
+      found_layer = .false.
+      stage_prot  = levee_prot_h0(i)
+
+      DO WHILE (j <= nlfp)
+         z_hi      = floodplain_curve(i)%flphgt(j)
+         dh        = MAX(z_hi - z_lo, 0._r8)
+         a_prot_hi = MAX(floodplain_curve(i)%flpaccare(j) - levee_unprot_area(i), 0._r8)
+         dv_layer  = 0.5_r8 * (a_prot_lo + a_prot_hi) * dh
+         IF (v_rem <= dv_layer .and. (dh > 0._r8 .or. v_rem <= 0._r8)) THEN
+            da_seg = MAX(a_prot_hi - a_prot_lo, 0._r8)
+            IF (v_rem <= 0._r8 .or. dh <= 0._r8) THEN
+               dz = 0._r8
+            ELSEIF (da_seg > 0._r8) THEN
+               slope_a = da_seg / dh
+               denom   = a_prot_lo + SQRT(MAX(a_prot_lo*a_prot_lo + 2._r8 * slope_a * v_rem, 0._r8))
+               IF (denom > 0._r8) THEN
+                  dz = 2._r8 * v_rem / denom
+               ELSE
+                  dz = 0._r8
+               ENDIF
+            ELSEIF (a_prot_lo > 0._r8) THEN
+               dz = v_rem / a_prot_lo
+            ELSE
+               dz = 0._r8
+            ENDIF
+            stage_prot  = z_lo + dz
+            found_layer = .true.
+            EXIT
+         ENDIF
+         v_rem     = MAX(v_rem - dv_layer, 0._r8)
+         z_lo      = z_hi
+         a_prot_lo = a_prot_hi
+         j         = j + 1
+      ENDDO
+
+      IF (.not. found_layer) THEN
+         a_prot_top = MAX(floodplain_curve(i)%flpaccare(nlfp) - levee_unprot_area(i), 0._r8)
+         IF (a_prot_top > 0._r8) THEN
+            stage_prot = floodplain_curve(i)%flphgt(nlfp) + v_rem / a_prot_top
+         ELSE
+            stage_prot = levee_hgt(i)
+         ENDIF
+      ENDIF
+
+      stage_prot = MAX(stage_prot, levee_prot_h0(i))
+
+   END FUNCTION levee_protected_stage_from_vol
+
+
+   ! =========================================================================
+   FUNCTION levee_protected_vol_from_stage (i, stage_prot) RESULT(vol_prot)
+   ! Exact forward integral of A_prot(z) = max(A_f_curve(z) - levee_unprot_area(i), 0)
+   ! from levee_prot_h0(i) to stage_prot [m^3].
+   USE MOD_Grid_RiverLakeNetwork, only: floodplain_curve
+   IMPLICIT NONE
+
+   integer,  intent(in) :: i
+   real(r8), intent(in) :: stage_prot
+   real(r8)             :: vol_prot
+
+   real(r8) :: z_lo, z_hi, dh, a_prot_lo, a_prot_hi, frac, a_top, a_prot_top
+   integer  :: j, nlfp
+
+      vol_prot = 0._r8
+      IF (stage_prot <= levee_prot_h0(i)) RETURN
+
+      nlfp      = floodplain_curve(i)%nlfp
+      z_lo      = levee_prot_h0(i)
+      a_prot_lo = 0._r8
+      j         = levee_prot_ilev(i)
+
+      DO WHILE (j <= nlfp)
+         z_hi      = floodplain_curve(i)%flphgt(j)
+         dh        = MAX(z_hi - z_lo, 0._r8)
+         a_prot_hi = MAX(floodplain_curve(i)%flpaccare(j) - levee_unprot_area(i), 0._r8)
+         IF (dh <= 0._r8) THEN
+            z_lo      = z_hi
+            a_prot_lo = a_prot_hi
+            j         = j + 1
+            CYCLE
+         ENDIF
+         IF (stage_prot <= z_hi) THEN
+            frac     = (stage_prot - z_lo) / dh
+            a_top    = a_prot_lo + frac * (a_prot_hi - a_prot_lo)
+            vol_prot = vol_prot + 0.5_r8 * (a_prot_lo + a_top) * (stage_prot - z_lo)
+            RETURN
+         ENDIF
+         vol_prot  = vol_prot + 0.5_r8 * (a_prot_lo + a_prot_hi) * dh
+         z_lo      = z_hi
+         a_prot_lo = a_prot_hi
+         j         = j + 1
+      ENDDO
+
+      a_prot_top = MAX(floodplain_curve(i)%flpaccare(nlfp) - levee_unprot_area(i), 0._r8)
+      IF (a_prot_top > 0._r8 .and. stage_prot > z_lo) THEN
+         vol_prot = vol_prot + a_prot_top * (stage_prot - z_lo)
+      ENDIF
+
+   END FUNCTION levee_protected_vol_from_stage
+
+
+   ! =========================================================================
    SUBROUTINE levee_fldstg (i, vol_total, wdsrf, levsto_out, levdph_out, fldfrc)
+   ! Single-pool equilibrium partitioner (used only for one-time non-levee to
+   ! levee spinup activation and Case A submerged restart validation, not for
+   ! routine dual-pool substep updates).
    ! =========================================================================
 
-   USE MOD_Grid_RiverLakeNetwork, only: topo_rivlen, topo_rivwth, topo_area, &
-      floodplain_curve
+   USE MOD_Grid_RiverLakeNetwork, only: topo_area, floodplain_curve
    IMPLICIT NONE
 
    integer,  intent(in)  :: i           ! unit catchment index
    real(r8), intent(in)  :: vol_total   ! total water volume [m^3]
    real(r8), intent(out) :: wdsrf       ! water depth for river+unprotected side [m]
    real(r8), intent(out) :: levsto_out  ! protected-side storage [m^3]
-   real(r8), intent(out) :: levdph_out  ! protected-side water depth [m]
+   real(r8), intent(out) :: levdph_out  ! protected stage above bank [m], 0 if dry
    real(r8), intent(out) :: fldfrc      ! flooded fraction of floodplain [0-1]
 
    ! Local variables
-   real(r8) :: rivstomax, rivlen, rivwth
-   real(r8) :: flddph, rivsto, dsto_fil, dsto_add
-   real(r8) :: dwth_inc, dwth_fil, dwth_add, ddph_fil, ddph_add
-   real(r8) :: fldgrd, fldsto_unprot
+   real(r8) :: rivstomax, flddph
+   real(r8) :: river_wet, protected_wet
    real(r8) :: visible_volume, partition_tol
-   integer  :: ilev, j, nlfp
 
       rivstomax = floodplain_curve(i)%rivstomax
 
       ! --- No levee: standard behavior ---
       IF (.not. has_levee(i)) THEN
          wdsrf      = floodplain_curve(i)%depth(vol_total)
-         levsto_out = 0.
-         levdph_out = 0.
-         IF (topo_area(i) > 0.) THEN
-            fldfrc = floodplain_curve(i)%floodarea(wdsrf) / topo_area(i)
-         ELSE
-            fldfrc = 0.
-         ENDIF
+         levsto_out = 0._r8
+         levdph_out = 0._r8
+         fldfrc = floodplain_curve(i)%floodarea(wdsrf) / topo_area(i)
          RETURN
-      ENDIF
-
-      rivlen = topo_rivlen(i)
-      rivwth = topo_rivwth(i)
-      nlfp   = floodplain_curve(i)%nlfp
-      IF (rivlen > 0._r8 .and. nlfp > 0) THEN
-         dwth_inc = topo_area(i) / (rivlen * nlfp)
-      ELSE
-         dwth_inc = 0._r8
       ENDIF
 
       IF (vol_total <= rivstomax) THEN
          !--- Case 0: water only in river channel ---
-         IF (floodplain_curve(i)%rivare > 0.) THEN
-            wdsrf = vol_total / floodplain_curve(i)%rivare
-         ELSE
-            wdsrf = 0.
-         ENDIF
-         levsto_out = 0.
-         levdph_out = 0.
-         fldfrc     = 0.
+         wdsrf      = floodplain_curve(i)%depth(vol_total)
+         levsto_out = 0._r8
+         levdph_out = 0._r8
 
       ELSE IF (vol_total < levee_bassto(i)) THEN
-         !--- Case 1: water below levee base, unprotected side only ---
-         j = 1
-         dsto_fil = rivstomax
-         dwth_fil = rivwth
-         ddph_fil = 0._r8
-
-         DO WHILE (j <= nlfp)
-            IF (vol_total <= levee_fldstomax(j, i)) EXIT
-            dsto_fil = levee_fldstomax(j, i)
-            dwth_fil = dwth_fil + dwth_inc
-            ddph_fil = floodplain_curve(i)%flphgt(j)
-            j = j + 1
-         ENDDO
-
-         IF (j <= nlfp) THEN
-            dsto_add = vol_total - dsto_fil
-            fldgrd = levee_fldgrd(j, i)
-            IF (fldgrd > 0._r8) THEN
-               dwth_add = -dwth_fil + SQRT(MAX(dwth_fil**2 + 2._r8*dsto_add / rivlen / fldgrd, 0._r8))
-            ELSE
-               dwth_add = 0._r8
-            ENDIF
-            flddph = ddph_fil + fldgrd * dwth_add
-         ELSE
-            dsto_add = vol_total - dsto_fil
-            dwth_add = 0._r8
-            IF (dwth_fil > 0._r8) THEN
-               flddph = ddph_fil + dsto_add / dwth_fil / rivlen
-            ELSE
-               flddph = ddph_fil
-            ENDIF
-         ENDIF
-
-         wdsrf      = floodplain_curve(i)%rivhgt + flddph
-         levsto_out = 0.
-         levdph_out = 0.
-         fldfrc = (-rivwth + dwth_fil + dwth_add) / (dwth_inc * nlfp)
-         fldfrc = MIN(MAX(fldfrc, 0._r8), levee_frc(i))
+         !--- Case 1: water below levee base, exact CTL curve (Zhao et al., 2025) ---
+         wdsrf      = floodplain_curve(i)%depth(vol_total)
+         levsto_out = 0._r8
+         levdph_out = 0._r8
 
       ELSE IF (vol_total < levee_topsto(i)) THEN
-         !--- Case 2: water between levee base and crest, unprotected side ---
-         IF ((levee_dst(i) + rivwth) * rivlen > 0.) THEN
-            flddph = levee_bashgt(i) + (vol_total - levee_bassto(i)) &
-               / ((levee_dst(i) + rivwth) * rivlen)
-         ELSE
-            flddph = levee_bashgt(i)
-         ENDIF
+         !--- Case 2: water between levee base and crest, river-side only ---
+         flddph = levee_bashgt(i) + (vol_total - levee_bassto(i)) / levee_unprot_area(i)
          wdsrf      = floodplain_curve(i)%rivhgt + flddph
-         levsto_out = 0.
-         levdph_out = 0.
-         fldfrc     = levee_frc(i)
+         levsto_out = 0._r8
+         levdph_out = 0._r8
 
       ELSE IF (vol_total < levee_filsto(i)) THEN
-         !--- Case 3: levee overtopping, both sides filling ---
-         wdsrf = floodplain_curve(i)%rivhgt + levee_hgt(i)
-         rivsto = rivstomax + rivlen * rivwth * levee_hgt(i)
-         fldsto_unprot = MAX(levee_topsto(i) - rivsto, 0._r8)
-         levsto_out = MAX(vol_total - rivsto - fldsto_unprot, 0._r8)
+         !--- Case 3: levee overtopping, river-side pinned at crest, protected side filling ---
+         wdsrf      = floodplain_curve(i)%rivhgt + levee_hgt(i)
+         levsto_out = MAX(vol_total - levee_topsto(i), 0._r8)
 
-         ilev = INT(levee_frc(i) * nlfp) + 1
-         ilev = MIN(MAX(ilev, 1), nlfp)
-         dsto_fil = levee_topsto(i)
-         dwth_fil = 0._r8
-         ddph_fil = 0._r8
-
-         j = ilev
-         DO WHILE (j <= nlfp)
-            dsto_add = (levee_dst(i) + rivwth) * (levee_hgt(i) - floodplain_curve(i)%flphgt(j)) * rivlen
-            IF (vol_total < levee_fldstomax(j, i) + dsto_add) EXIT
-            dsto_fil = levee_fldstomax(j, i) + dsto_add
-            dwth_fil = dwth_inc * j - levee_dst(i)
-            ddph_fil = floodplain_curve(i)%flphgt(j) - levee_bashgt(i)
-            j = j + 1
-         ENDDO
-
-         IF (j <= nlfp) THEN
-            dsto_add = vol_total - dsto_fil
-            fldgrd = levee_fldgrd(j, i)
-            IF (fldgrd > 0._r8) THEN
-               dwth_add = -dwth_fil + SQRT(MAX(dwth_fil**2 + 2._r8*dsto_add / rivlen / fldgrd, 0._r8))
-            ELSE
-               dwth_add = 0._r8
-            ENDIF
-            ddph_add = dwth_add * fldgrd
-            levdph_out = levee_bashgt(i) + ddph_fil + ddph_add
-            fldfrc = (dwth_fil + dwth_add + levee_dst(i)) / (dwth_inc * nlfp)
-            fldfrc = MAX(fldfrc, 0._r8)
-            fldfrc = MIN(fldfrc, 1._r8)
-         ELSE
-            dsto_add = vol_total - dsto_fil
-            IF (dwth_fil > 0._r8) THEN
-               ddph_add = dsto_add / dwth_fil / rivlen
-            ELSE
-               ddph_add = 0._r8
-            ENDIF
-            levdph_out = levee_bashgt(i) + ddph_fil + ddph_add
-            fldfrc = 1.0_r8
-         ENDIF
+         levdph_out = levee_protected_stage_from_vol(i, levsto_out)
+         levdph_out = MIN(MAX(levdph_out, levee_prot_h0(i)), levee_hgt(i))
 
       ELSE
-         !--- Case 4: water above levee crest, both sides fully flooded ---
-         wdsrf    = levee_total_depth(i, vol_total)
-         flddph   = wdsrf - floodplain_curve(i)%rivhgt
+         !--- Case 4: water above levee crest, exact CTL curve ---
+         wdsrf      = floodplain_curve(i)%depth(vol_total)
+         flddph     = MAX(wdsrf - floodplain_curve(i)%rivhgt, 0._r8)
          levdph_out = flddph
-         fldfrc = levee_total_flood_fraction_from_depth(i, wdsrf)
 
-         rivsto = rivstomax + rivlen * rivwth * flddph
-         dsto_add = (flddph - levee_hgt(i)) * (levee_dst(i) + rivwth) * rivlen
-         fldsto_unprot = MAX(levee_topsto(i) + dsto_add - rivsto, 0._r8)
-         levsto_out = MAX(vol_total - rivsto - fldsto_unprot, 0._r8)
+         visible_volume = levee_topsto(i) + levee_unprot_area(i) * MAX(flddph - levee_hgt(i), 0._r8)
+         ! A crest below h0 has no Case 3. Avoid a spurious pool from subtraction.
+         IF (levee_unprot_area(i) >= topo_area(i) .or. flddph <= levee_prot_h0(i)) THEN
+            levsto_out = 0._r8
+         ELSE
+            levsto_out = MAX(vol_total - visible_volume, 0._r8)
+         ENDIF
       ENDIF
+
+      IF (levsto_out == 0._r8) levdph_out = 0._r8
+      CALL levee_wet_areas(i, wdsrf, levsto_out, levdph_out, river_wet, protected_wet)
+      fldfrc = (river_wet + protected_wet) / topo_area(i)
 
 #if (defined CoLMDEBUG)
       ! Debug invariant checks for the levee storage partition:
@@ -478,6 +554,109 @@ CONTAINS
 
 
    ! =========================================================================
+   SUBROUTINE levee_dual_pool_diag (i, visible_volume, protected_volume, &
+      wdsrf, levdph_out, fldfrc)
+   ! Read-only diagnostic for independent dual-pool (V, P) inventories.
+   ! Computes river stage, protected stage, and combined wet-area fraction
+   ! without merging or mutating visible_volume, protected_volume, levsto, or
+   ! levdph (safe to call from FloodFeedback publishing and diagnostics).
+   USE MOD_Grid_RiverLakeNetwork, only: topo_area, floodplain_curve
+   IMPLICIT NONE
+
+   integer,  intent(in)  :: i
+   real(r8), intent(in)  :: visible_volume
+   real(r8), intent(in)  :: protected_volume
+   real(r8), intent(out) :: wdsrf
+   real(r8), intent(out) :: levdph_out
+   real(r8), intent(out) :: fldfrc
+
+   real(r8) :: v_eff, p_eff, river_wet, protected_wet
+
+      v_eff = MAX(visible_volume, 0._r8)
+      p_eff = MAX(protected_volume, 0._r8)
+
+      IF (.not. has_levee(i)) THEN
+         wdsrf      = floodplain_curve(i)%depth(v_eff)
+         levdph_out = 0._r8
+         fldfrc     = floodplain_curve(i)%floodarea(wdsrf) / topo_area(i)
+         RETURN
+      ENDIF
+
+      IF (v_eff + p_eff >= levee_filsto(i)) THEN
+         wdsrf = floodplain_curve(i)%depth(v_eff + p_eff)
+         IF (p_eff > 0._r8) THEN
+            levdph_out = MAX(wdsrf - floodplain_curve(i)%rivhgt, 0._r8)
+         ELSE
+            levdph_out = 0._r8
+         ENDIF
+      ELSE
+         wdsrf      = levee_river_stage_from_vol(i, MIN(v_eff, levee_topsto(i)))
+         levdph_out = levee_protected_stage_from_vol(i, p_eff)
+      ENDIF
+
+      CALL levee_wet_areas(i, wdsrf, p_eff, levdph_out, river_wet, protected_wet)
+      fldfrc = (river_wet + protected_wet) / topo_area(i)
+
+   END SUBROUTINE levee_dual_pool_diag
+
+
+   ! =========================================================================
+   SUBROUTINE levee_restore_dual_pool (i, visible_volume, protected_volume, &
+      restart_levee_enabled, wdsrf, levdph_out, fldfrc)
+   ! Validate and diagnose dual-pool inventories during restart restoration.
+   ! - Same-mode levee restart (restart_levee_enabled=.true.): preserves
+   !   non-equilibrium (V, P) inventories verbatim; checks exact submerged
+   !   partition above levee_filsto and crest capacity bounds below it.
+   ! - First activation of L from a non-L seed: performs a single equilibrium
+   !   partition via levee_fldstg so V and P start consistent with total mass.
+   USE MOD_Grid_RiverLakeNetwork, only: topo_area, floodplain_curve
+   IMPLICIT NONE
+
+   integer,  intent(in)    :: i
+   real(r8), intent(inout) :: visible_volume
+   real(r8), intent(inout) :: protected_volume
+   logical,  intent(in)    :: restart_levee_enabled
+   real(r8), intent(out)   :: wdsrf
+   real(r8), intent(out)   :: levdph_out
+   real(r8), intent(out)   :: fldfrc
+
+   real(r8) :: vol_total, tol, p_crest, p_sub, river_wet, protected_wet
+
+      IF (.not. has_levee(i)) THEN
+         wdsrf            = floodplain_curve(i)%depth(visible_volume)
+         protected_volume = 0._r8
+         levdph_out       = 0._r8
+         fldfrc           = floodplain_curve(i)%floodarea(wdsrf) / topo_area(i)
+         RETURN
+      ENDIF
+
+      vol_total = visible_volume + protected_volume
+      tol       = 1.e-10_r8 * MAX(1._r8, vol_total)
+      p_crest   = MAX(levee_filsto(i) - levee_topsto(i), 0._r8)
+
+      IF (restart_levee_enabled) THEN
+         IF (vol_total >= levee_filsto(i)) THEN
+            CALL levee_fldstg(i, vol_total, wdsrf, p_sub, levdph_out, fldfrc)
+            IF (ABS(p_sub - protected_volume) > tol) &
+               CALL CoLM_stop('Dual-pool restart submerged pools disagree with levee geometry')
+            IF (protected_volume <= 0._r8) levdph_out = 0._r8
+            CALL levee_wet_areas(i, wdsrf, protected_volume, levdph_out, river_wet, protected_wet)
+            fldfrc = (river_wet + protected_wet) / topo_area(i)
+         ELSE
+            IF (visible_volume > levee_topsto(i) + tol .or. protected_volume > p_crest + tol) &
+               CALL CoLM_stop('Dual-pool restart pools exceed levee crest capacity')
+            CALL levee_dual_pool_diag(i, visible_volume, protected_volume, &
+               wdsrf, levdph_out, fldfrc)
+         ENDIF
+      ELSE
+         CALL levee_fldstg(i, vol_total, wdsrf, protected_volume, levdph_out, fldfrc)
+         visible_volume = vol_total - protected_volume
+      ENDIF
+
+   END SUBROUTINE levee_restore_dual_pool
+
+
+   ! =========================================================================
    SUBROUTINE levee_apply_protected_flux (i, protected_hflux, dt, clipped_volume)
    ! =========================================================================
 
@@ -488,7 +667,7 @@ CONTAINS
    real(r8), intent(in)  :: dt
    real(r8), intent(out), optional :: clipped_volume
 
-   real(r8) :: protected_raw, clip_tol, wdsrf_dummy, levsto_dummy, fldfrc_dummy
+   real(r8) :: protected_raw, clip_tol
 
       IF (present(clipped_volume)) clipped_volume = 0._r8
       IF (.not. allocated(levsto)) RETURN
@@ -507,8 +686,7 @@ CONTAINS
       levsto(i) = max(protected_raw, 0._r8)
       IF (allocated(levdph) .and. i <= size(levdph)) THEN
          IF (allocated(has_levee) .and. i <= size(has_levee) .and. has_levee(i) .and. levsto(i) > 0._r8) THEN
-            CALL levee_fldstg(i, levee_topsto(i) + levsto(i), &
-               wdsrf_dummy, levsto_dummy, levdph(i), fldfrc_dummy)
+            levdph(i) = levee_protected_stage_from_vol(i, levsto(i))
          ELSE
             levdph(i) = 0._r8
          ENDIF
@@ -519,9 +697,30 @@ CONTAINS
 
    ! =========================================================================
    SUBROUTINE levee_repartition_storage (i, visible_volume, wdsrf, fldfrc, &
-      vis_vol_bef, levsto_bef)
+      vis_vol_bef, levsto_bef, dt)
+   ! Independent dual-pool levee exchange with one-way gravity flap-gate /
+   ! culvert drainage across four physical regimes:
+   !   Case A (V + P >= filsto): fully submerged above crest; water surface is
+   !     flat and matches CTL free curve identically.
+   !   Case B (V + P < filsto, V > topsto): river-side overtopping spills
+   !     excess (V - topsto) into P; z_v = h_lev >= z_p so flap gate is closed.
+   !   Case C (V + P < filsto, P > p_crest): protected-side overtopping spills
+   !     excess (P - p_crest) back into V before evaluating Case D (also
+   !     handles degenerate crests where p_crest == 0).
+   !   Case D (un-overtopped, V <= topsto, P <= p_crest): stages z_v and z_p
+   !     evolve independently. When z_v >= z_p the flap gate stays closed
+   !     (dp = 0), preventing uphill siphoning (L x B fix). When z_v < z_p,
+   !     P > 0, dt > 0, and DEF_LEVEE_DRAIN_TAU > 0, gravity drainage relaxes
+   !     P -> V exponentially with timescale tau toward the equal-stage
+   !     equilibrium (z_v == z_p).
+   !
+   ! Omitting dt (or dt <= 0) resolves overtopping/submergence and refreshes
+   ! stages without draining (used at runoff admission and flood-feedback
+   ! debit). DEF_LEVEE_DRAIN_TAU <= 0 disables drainage (pure closed dual-pool).
    ! =========================================================================
 
+   USE MOD_Namelist,              only: DEF_LEVEE_DRAIN_TAU
+   USE MOD_Grid_RiverLakeNetwork, only: topo_area, floodplain_curve
    IMPLICIT NONE
 
    integer,  intent(in)    :: i
@@ -530,231 +729,147 @@ CONTAINS
    real(r8), intent(out)   :: fldfrc
    real(r8), intent(out), optional :: vis_vol_bef
    real(r8), intent(out), optional :: levsto_bef
+   real(r8), intent(in),  optional :: dt
 
-   real(r8) :: vol_total
+   real(r8) :: vol_total, v_cur, p_cur, topsto, filsto, p_crest, rivhgt
+   real(r8) :: flddph, vis_new, p_new, z_v, z_p, dt_step, tau
+   real(r8) :: wdsrf_eq, z_eq, p_eq, dp_max, x, frac_drain, dp
+   real(r8) :: river_wet, protected_wet
+#ifdef CoLMDEBUG
+   real(r8) :: partition_tol
+#endif
 
       IF (present(vis_vol_bef)) vis_vol_bef = visible_volume
       IF (present(levsto_bef))  levsto_bef  = levsto(i)
 
-      vol_total = visible_volume + levsto(i)
-      CALL levee_fldstg(i, vol_total, wdsrf, levsto(i), levdph(i), fldfrc)
-      visible_volume = vol_total - levsto(i)
+      IF (.not. has_levee(i)) THEN
+         wdsrf     = floodplain_curve(i)%depth(visible_volume)
+         levsto(i) = 0._r8
+         levdph(i) = 0._r8
+         fldfrc    = floodplain_curve(i)%floodarea(wdsrf) / topo_area(i)
+         RETURN
+      ENDIF
+
+      v_cur     = MAX(visible_volume, 0._r8)
+      p_cur     = MAX(levsto(i), 0._r8)
+      vol_total = v_cur + p_cur
+      topsto    = levee_topsto(i)
+      filsto    = levee_filsto(i)
+      p_crest   = MAX(filsto - topsto, 0._r8)
+      rivhgt    = floodplain_curve(i)%rivhgt
+      dt_step   = 0._r8
+      IF (present(dt)) dt_step = MAX(dt, 0._r8)
+      tau       = DEF_LEVEE_DRAIN_TAU
+      dp        = 0._r8
+
+      IF (vol_total >= filsto) THEN
+         !--- Case A: Full submergence above levee crest (matches CTL) ---
+         wdsrf   = floodplain_curve(i)%depth(vol_total)
+         flddph  = MAX(wdsrf - rivhgt, 0._r8)
+         vis_new = topsto + levee_unprot_area(i) * MAX(flddph - levee_hgt(i), 0._r8)
+         IF (levee_unprot_area(i) >= topo_area(i) .or. flddph <= levee_prot_h0(i)) THEN
+            p_new = 0._r8
+         ELSE
+            p_new = MAX(vol_total - vis_new, 0._r8)
+         ENDIF
+         v_cur     = vol_total - p_new
+         p_cur     = p_new
+         IF (p_cur > 0._r8) THEN
+            levdph(i) = flddph
+         ELSE
+            levdph(i) = 0._r8
+         ENDIF
+
+      ELSE IF (v_cur > topsto) THEN
+         !--- Case B: River-side overtopping into protected side (z_v = h_lev >= z_p) ---
+         p_cur     = MAX(vol_total - topsto, 0._r8)
+         v_cur     = vol_total - p_cur
+         wdsrf     = rivhgt + levee_hgt(i)
+         levdph(i) = levee_protected_stage_from_vol(i, p_cur)
+
+      ELSE
+         !--- Case C: Protected-side overtopping back into river ---
+         IF (p_cur > p_crest) THEN
+            p_cur = p_crest
+            v_cur = MAX(vol_total - p_cur, 0._r8)
+         ENDIF
+
+         !--- Case D: Un-overtopped dual-pool + one-way gravity flap-gate ---
+         wdsrf = levee_river_stage_from_vol(i, v_cur)
+         z_v   = wdsrf - rivhgt
+         z_p   = levee_protected_stage_from_vol(i, p_cur)
+
+         IF (p_cur > 0._r8 .and. z_v < z_p .and. dt_step > 0._r8 .and. tau > 0._r8) THEN
+            ! Exact equal-stage equilibrium without iteration: Scheme C ensures
+            ! V_riv(z) + P_prot(z) == S_free(rivhgt + z) identically for z <= h_lev,
+            ! so z_eq from the free curve gives the exact P_eq and guarantees
+            ! zero overshoot (z_v_new <= z_p_new) for any dt and tau.
+            wdsrf_eq = floodplain_curve(i)%depth(vol_total)
+            z_eq     = wdsrf_eq - rivhgt
+            p_eq     = levee_protected_vol_from_stage(i, z_eq)
+            dp_max   = MAX(p_cur - p_eq, 0._r8)
+            IF (dp_max > 0._r8) THEN
+               x = dt_step / tau
+               IF (x >= 50._r8) THEN
+                  ! Avoid EXP(-x) underflow / denormals; snap to full equilibrium.
+                  frac_drain = 1._r8
+               ELSEIF (x < 1.e-8_r8) THEN
+                  ! 2nd-order Taylor expansion avoids cancellation in 1 - EXP(-x).
+                  frac_drain = x * (1._r8 - 0.5_r8 * x)
+               ELSE
+                  frac_drain = 1._r8 - EXP(-x)
+               ENDIF
+               ! Cap by P and river-side headroom below crest for mass & crest bounds.
+               dp = MIN(dp_max * frac_drain, p_cur, MAX(topsto - v_cur, 0._r8))
+               ! Snap subnormal tail to 0 only when draining toward a dry protected pool.
+               IF (p_eq == 0._r8 .and. dp > 0._r8 .and. (p_cur - dp) < 1.e-30_r8) dp = p_cur
+               IF (dp > 0._r8) THEN
+                  v_cur = v_cur + dp
+                  p_cur = p_cur - dp
+                  wdsrf = levee_river_stage_from_vol(i, v_cur)
+                  z_p   = levee_protected_stage_from_vol(i, p_cur)
+               ENDIF
+            ENDIF
+         ENDIF
+         levdph(i) = z_p
+      ENDIF
+
+      visible_volume = v_cur
+      levsto(i)      = p_cur
+      IF (levsto(i) == 0._r8) levdph(i) = 0._r8
+
+      CALL levee_wet_areas(i, wdsrf, levsto(i), levdph(i), river_wet, protected_wet)
+      fldfrc = (river_wet + protected_wet) / topo_area(i)
+
+#ifdef CoLMDEBUG
+      partition_tol = max(1._r8, abs(vol_total)) * 1.e-9_r8
+      IF (abs((visible_volume + levsto(i)) - vol_total) > partition_tol .or. &
+          visible_volume < -partition_tol .or. levsto(i) < -partition_tol .or. &
+          fldfrc < -1.e-9_r8 .or. fldfrc > 1._r8 + 1.e-9_r8 .or. &
+          wdsrf < -1.e-9_r8 .or. levdph(i) < -1.e-9_r8) THEN
+         write(*,'(A,I0,6(A,ES13.5))') 'ERROR levee_repartition_storage invariant: i=', i, &
+            ' vol_total=', vol_total, ' visible=', visible_volume, &
+            ' levsto=', levsto(i), ' wdsrf=', wdsrf, &
+            ' levdph=', levdph(i), ' fldfrc=', fldfrc
+         CALL CoLM_stop()
+      ENDIF
+      IF (dp > 0._r8 .and. levsto(i) > 0._r8) THEN
+         IF ((wdsrf - rivhgt) > levdph(i) + 1.e-6_r8) THEN
+            write(*,'(A,I0,2(A,ES13.5))') 'ERROR levee_repartition_storage flap-gate overshoot: i=', i, &
+               ' z_v=', wdsrf - rivhgt, ' z_p=', levdph(i)
+            CALL CoLM_stop()
+         ENDIF
+      ENDIF
+#endif
 
    END SUBROUTINE levee_repartition_storage
-
-
-   ! =========================================================================
-   FUNCTION levee_total_volume_from_depth (i, wdsrf) RESULT(volume)
-   ! =========================================================================
-
-   USE MOD_Grid_RiverLakeNetwork, only: topo_rivlen, topo_rivwth, topo_area, &
-      floodplain_curve
-   IMPLICIT NONE
-
-   integer,  intent(in) :: i
-   real(r8), intent(in) :: wdsrf
-   real(r8)             :: volume
-
-   integer  :: j, nlfp
-   real(r8) :: rivlen, rivwth, dwth_inc
-   real(r8) :: flddph, dhgtpre, dhgtnow, dwth_fil, dwth_add, fldgrd
-   real(r8) :: dsto_fil, dsto_add
-
-      IF (wdsrf <= 0._r8) THEN
-         volume = 0._r8
-         RETURN
-      ENDIF
-
-      IF (wdsrf <= floodplain_curve(i)%rivhgt) THEN
-         volume = wdsrf * floodplain_curve(i)%rivare
-         RETURN
-      ENDIF
-
-      rivlen = topo_rivlen(i)
-      rivwth = topo_rivwth(i)
-      nlfp   = floodplain_curve(i)%nlfp
-      IF (rivlen <= 0._r8 .or. topo_area(i) <= 0._r8 .or. nlfp <= 0) THEN
-         volume = floodplain_curve(i)%volume(wdsrf)
-         RETURN
-      ENDIF
-
-      flddph   = wdsrf - floodplain_curve(i)%rivhgt
-      dwth_inc = topo_area(i) / (rivlen * nlfp)
-
-      j         = 1
-      dsto_fil  = floodplain_curve(i)%rivstomax
-      dwth_fil  = rivwth
-      dhgtpre   = 0._r8
-
-      DO WHILE (j <= nlfp)
-         IF (flddph <= floodplain_curve(i)%flphgt(j)) EXIT
-         dsto_fil = levee_fldstomax(j, i)
-         dwth_fil = rivwth + dwth_inc * j
-         dhgtpre  = floodplain_curve(i)%flphgt(j)
-         j = j + 1
-      ENDDO
-
-      dhgtnow = MAX(flddph - dhgtpre, 0._r8)
-      IF (j <= nlfp) THEN
-         fldgrd = levee_fldgrd(j, i)
-         IF (fldgrd > 0._r8) THEN
-            dwth_add = dhgtnow / fldgrd
-         ELSE
-            dwth_add = 0._r8
-         ENDIF
-         dsto_add = (dwth_fil + 0.5_r8 * dwth_add) * dhgtnow * rivlen
-      ELSE
-         dsto_add = dwth_fil * dhgtnow * rivlen
-      ENDIF
-
-      volume = MAX(dsto_fil + dsto_add, 0._r8)
-
-   END FUNCTION levee_total_volume_from_depth
-
-
-   ! =========================================================================
-   FUNCTION levee_total_depth (i, volume) RESULT(wdsrf)
-   ! =========================================================================
-
-   USE MOD_Grid_RiverLakeNetwork, only: topo_rivlen, topo_rivwth, topo_area, &
-      floodplain_curve
-   IMPLICIT NONE
-
-   integer,  intent(in) :: i
-   real(r8), intent(in) :: volume
-   real(r8)             :: wdsrf
-
-   integer  :: j, nlfp
-   real(r8) :: rivlen, rivwth, dwth_inc
-   real(r8) :: dsto_fil, dsto_add, dwth_fil, dwth_add, ddph_fil, fldgrd
-
-      IF (volume <= 0._r8) THEN
-         wdsrf = 0._r8
-         RETURN
-      ENDIF
-
-      IF (volume <= floodplain_curve(i)%rivstomax) THEN
-         IF (floodplain_curve(i)%rivare > 0._r8) THEN
-            wdsrf = volume / floodplain_curve(i)%rivare
-         ELSE
-            wdsrf = 0._r8
-         ENDIF
-         RETURN
-      ENDIF
-
-      rivlen = topo_rivlen(i)
-      rivwth = topo_rivwth(i)
-      nlfp   = floodplain_curve(i)%nlfp
-      IF (rivlen <= 0._r8 .or. topo_area(i) <= 0._r8 .or. nlfp <= 0) THEN
-         wdsrf = floodplain_curve(i)%depth(volume)
-         RETURN
-      ENDIF
-
-      dwth_inc = topo_area(i) / (rivlen * nlfp)
-
-      j         = 1
-      dsto_fil  = floodplain_curve(i)%rivstomax
-      dwth_fil  = rivwth
-      ddph_fil  = 0._r8
-
-      DO WHILE (j <= nlfp)
-         IF (volume <= levee_fldstomax(j, i)) EXIT
-         dsto_fil = levee_fldstomax(j, i)
-         dwth_fil = rivwth + dwth_inc * j
-         ddph_fil = floodplain_curve(i)%flphgt(j)
-         j = j + 1
-      ENDDO
-
-      dsto_add = MAX(volume - dsto_fil, 0._r8)
-      IF (j <= nlfp) THEN
-         fldgrd = levee_fldgrd(j, i)
-         IF (fldgrd > 0._r8) THEN
-            dwth_add = -dwth_fil + SQRT(MAX(dwth_fil**2 + 2._r8*dsto_add / rivlen / fldgrd, 0._r8))
-            wdsrf = floodplain_curve(i)%rivhgt + ddph_fil + fldgrd * dwth_add
-         ELSE
-            wdsrf = floodplain_curve(i)%rivhgt + ddph_fil
-         ENDIF
-      ELSE
-         IF (dwth_fil > 0._r8 .and. rivlen > 0._r8) THEN
-            wdsrf = floodplain_curve(i)%rivhgt + ddph_fil + dsto_add / dwth_fil / rivlen
-         ELSE
-            wdsrf = floodplain_curve(i)%rivhgt + ddph_fil
-         ENDIF
-      ENDIF
-
-   END FUNCTION levee_total_depth
-
-
-   ! =========================================================================
-   FUNCTION levee_total_flood_fraction_from_depth (i, wdsrf) RESULT(fldfrc)
-   ! =========================================================================
-
-   USE MOD_Grid_RiverLakeNetwork, only: topo_rivlen, topo_rivwth, topo_area, floodplain_curve
-   IMPLICIT NONE
-
-   integer,  intent(in) :: i
-   real(r8), intent(in) :: wdsrf
-   real(r8)             :: fldfrc
-
-   integer  :: j, nlfp
-   real(r8) :: rivlen, rivwth, dwth_inc
-   real(r8) :: flddph, dhgtpre, dwth_fil, dwth_add, fldgrd
-
-      IF (wdsrf <= floodplain_curve(i)%rivhgt) THEN
-         fldfrc = 0._r8
-         RETURN
-      ENDIF
-
-      rivlen = topo_rivlen(i)
-      nlfp   = floodplain_curve(i)%nlfp
-      IF (rivlen <= 0._r8 .or. topo_area(i) <= 0._r8 .or. nlfp <= 0) THEN
-         fldfrc = 0._r8
-         IF (topo_area(i) > 0._r8) fldfrc = floodplain_curve(i)%floodarea(wdsrf) / topo_area(i)
-         fldfrc = MIN(MAX(fldfrc, 0._r8), 1._r8)
-         RETURN
-      ENDIF
-
-      flddph   = wdsrf - floodplain_curve(i)%rivhgt
-      rivwth   = MAX(topo_rivwth(i), 0._r8)
-      dwth_inc = topo_area(i) / (rivlen * nlfp)
-
-      j         = 1
-      dwth_fil  = rivwth
-      dhgtpre   = 0._r8
-
-      DO WHILE (j <= nlfp)
-         IF (flddph <= floodplain_curve(i)%flphgt(j)) EXIT
-         dwth_fil = rivwth + dwth_inc * j
-         dhgtpre  = floodplain_curve(i)%flphgt(j)
-         j = j + 1
-      ENDDO
-
-      IF (j <= nlfp) THEN
-         fldgrd = levee_fldgrd(j, i)
-         IF (fldgrd > 0._r8) THEN
-            dwth_add = MAX(flddph - dhgtpre, 0._r8) / fldgrd
-         ELSE
-            dwth_add = 0._r8
-         ENDIF
-      ELSE
-         dwth_add = 0._r8
-      ENDIF
-
-      IF (dwth_inc > 0._r8) THEN
-         fldfrc = (-rivwth + dwth_fil + dwth_add) / (dwth_inc * nlfp)
-      ELSE
-         fldfrc = 0._r8
-      ENDIF
-      fldfrc = MIN(MAX(fldfrc, 0._r8), 1._r8)
-
-   END FUNCTION levee_total_flood_fraction_from_depth
 
 
    ! =========================================================================
    FUNCTION levee_visible_volume_from_stage (i, wdsrf, levsto_in) RESULT(visible_volume)
    ! =========================================================================
 
-   USE MOD_Grid_RiverLakeNetwork, only: topo_rivlen, topo_rivwth, floodplain_curve
+   USE MOD_Grid_RiverLakeNetwork, only: floodplain_curve
    IMPLICIT NONE
 
    integer,  intent(in) :: i
@@ -777,12 +892,12 @@ CONTAINS
       flddph = wdsrf - floodplain_curve(i)%rivhgt
 
       IF (flddph <= levee_bashgt(i)) THEN
-         visible_volume = levee_total_volume_from_depth(i, wdsrf)
+         visible_volume = floodplain_curve(i)%volume(wdsrf)
       ELSEIF (flddph <= levee_hgt(i) + 1.e-6_r8) THEN
-         visible_volume = levee_bassto(i) + (levee_dst(i) + topo_rivwth(i)) &
-            * MAX(flddph - levee_bashgt(i), 0._r8) * topo_rivlen(i)
+         visible_volume = levee_bassto(i) + levee_unprot_area(i) &
+            * MAX(flddph - levee_bashgt(i), 0._r8)
       ELSE
-         visible_volume = levee_total_volume_from_depth(i, wdsrf) - MAX(levsto_in, 0._r8)
+         visible_volume = floodplain_curve(i)%volume(wdsrf) - MAX(levsto_in, 0._r8)
       ENDIF
 
       visible_volume = MAX(visible_volume, 0._r8)
@@ -893,9 +1008,11 @@ CONTAINS
       do_fold = .false.
       IF (present(fold_protected_to_visible)) do_fold = fold_protected_to_visible
       ! Fold protected storage whenever the current configuration no longer
-      ! has a levee at that cell. This covers both a global levee-off restart
-      ! and per-cell mask/geometry changes; silently zeroing levsto here would
-      ! violate the restart water budget.
+      ! has a levee at that cell (global levee-off restart or per-cell levee
+      ! removal); silently zeroing levsto here would violate the restart water
+      ! budget. Same-mode restarts do not support arbitrary levee geometry edits
+      ! (levee_hgt/levee_frc changes or adding levees on wet cells); incompatible
+      ! (V, P) inventories are rejected in levee_restore_dual_pool.
       folded_volume = 0._r8
       n_folded_cells = 0
       fold_failed = .false.
@@ -1013,10 +1130,11 @@ CONTAINS
       IF (allocated(levee_bashgt )) deallocate(levee_bashgt )
       IF (allocated(levee_bassto )) deallocate(levee_bassto )
       IF (allocated(levee_topsto )) deallocate(levee_topsto )
-      IF (allocated(levee_filsto )) deallocate(levee_filsto )
-      IF (allocated(levee_fldstomax)) deallocate(levee_fldstomax)
-      IF (allocated(levee_fldgrd    )) deallocate(levee_fldgrd    )
-      IF (allocated(levsto        )) deallocate(levsto        )
+      IF (allocated(levee_filsto      )) deallocate(levee_filsto      )
+      IF (allocated(levee_unprot_area )) deallocate(levee_unprot_area )
+      IF (allocated(levee_prot_h0     )) deallocate(levee_prot_h0     )
+      IF (allocated(levee_prot_ilev   )) deallocate(levee_prot_ilev   )
+      IF (allocated(levsto            )) deallocate(levsto            )
       IF (allocated(levdph        )) deallocate(levdph        )
 
    END SUBROUTINE levee_final
